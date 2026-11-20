@@ -60,7 +60,8 @@ claude-medication-assistant/
 ### How my two loops work (`src/index.ts` + `src/agent.ts`)
 
 The outer loop is in `index.ts`. The inner loop is `sendMessage()` in `agent.ts`, so the tests can
-drive the same agent with a list of messages instead of the keyboard.
+drive the same agent with a list of messages instead of the keyboard. Since roadmap Step 6 the inner
+loop is the SDK's **Tool Runner**; the picture below is what it does for me.
 
 ```
 messages = []                         ← ONE conversation for the whole program
@@ -180,7 +181,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
 
 > **Numbering note:** in my chat with Claude Code I numbered the work differently. My "Step 3: chat loop"
 > is part of roadmap Step 4 below, my "Step 4: find, correct and stop" and "Step 5: daily schedule" are
-> roadmap Step 5.
+> roadmap Step 5. My "Step 7: automated tests" is roadmap Step 7, and my "Step 8: Tool Runner" is
+> roadmap Step 6.
 
 ### Phase 0: Setup
 
@@ -231,10 +233,26 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
   - ⬜ Test it in the chat (see the test list in my Step 4/5 notes below), then commit.
   - Done when: user stories 1, 2 and 3 from the business case work.
 
-- ⬜ **Step 6: Switch to Tool Runner + Zod**
-  - Replace my hand-written loop with `client.beta.messages.toolRunner(...)` and `betaZodTool(...)`.
-  - Learn: what the SDK does for me, and why I wrote it by hand first.
-  - Done when: same behaviour, less code.
+- ✅ **Step 6: Switch to Tool Runner + Zod** *(my chat "Step 8")*
+  - ✅ Each tool is `betaZodTool({ name, description, inputSchema, run })` (through my small `defineTool`
+    helper in `src/tools.ts`). The Zod schema is the only place the fields are written; the old JSON
+    schemas and the `switch` by tool name are gone.
+  - ✅ `client.beta.messages.toolRunner({ ..., max_iterations: 5, thread: false })` in `src/agent.ts`
+    replaces my `for` loop.
+  - What the SDK now does for me: call Claude, check `stop_reason`, check the input with Zod, call `run()`,
+    send all results back in one message (`is_error: true` if `run()` throws), repeat.
+  - What I still had to handle myself:
+    - **Strict mode vs Zod's JSON schema.** Zod adds `minimum`/`maximum`/`minLength`/`pattern` and
+      `$ref`, which strict tools don't accept. `toStrictSchema` cleans the schema that's *sent*; Zod still
+      checks everything on the way in. I checked that the 8 definitions sent are identical to before.
+    - **Tools run at the same time.** The runner runs all calls in one reply in parallel (`Promise.all`).
+      My tools read-modify-write JSON files, so two `add_medication` calls could lose one. They now wait
+      in a queue (`oneAtATime`).
+    - **`thread: false`.** By default the runner keeps the conversation on Anthropic's servers for a few
+      minutes and sends only the new part (beta "message threads"). I keep my own full `messages` instead.
+    - **The history between my messages.** The runner gets a copy; when it worked, everything new
+      (thinking blocks, tool calls, tool results) is added to the end of my `messages`.
+  - Done: same behaviour (`npm test` 20/20), less code.
 
 - 🟡 **Step 7: Test set (my "eval")**
   - ✅ `tests/cases.ts`: 20 **fictional** scripted conversations (not single sentences), each with
@@ -242,7 +260,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
   - ✅ `npm test` (not `npm run eval`) runs them, each in a fresh temporary data folder (never my `data/`).
     Prints PASS/FAIL with the reason, the score, **guessed doses**, **false claims** and **API errors**.
   - ✅ The agent loop moved to `src/agent.ts` so the chat and the tests share the same code.
-  - ⬜ First real run, then write the score here.
+  - ✅ First real run (after switching to the Tool Runner, 2026-11-20): **20/20 passed, 0 guessed doses,
+    0 false claims, 0 API errors.**
   - Targets: **18/20 passed**, **0 guessed doses**, **0 API errors**.
   - Run it after every change from now on. (Claude's answers vary a bit, so one failure ≠ a bug: re-run that
     case with `--only` and `--verbose` and read the conversation.)

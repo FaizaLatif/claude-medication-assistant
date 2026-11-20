@@ -1,19 +1,24 @@
-// The agent: the system prompt plus the hand-written agent loop.
-// Used by BOTH the terminal chat (index.ts) and the automated tests
-// (tests/run.ts), so there is only one copy of this logic.
+// The agent: the system prompt plus the agent loop, which is now the SDK's
+// Tool Runner. Used by BOTH the terminal chat (index.ts) and the automated
+// tests (tests/run.ts), so there is only one copy of this logic.
 //
 // sendMessage() handles one message I send:
-//   1. Add my message (with [Now: ...] in front) to the conversation.
-//   2. The agent loop:
-//        send the conversation to Claude, then look at stop_reason:
-//          "end_turn"  -> Claude is done; keep its answer.
-//          "tool_use"  -> run the tool, add the result, go round again.
-//          anything else -> stop and say why.
-//        Never go round more than MAX_TURNS times (a safety net).
-//   3. If it broke halfway, undo my message, so the conversation stays valid.
+//   1. Give the Tool Runner the conversation so far + my new message
+//      (with [Now: ...] in front).
+//   2. The Tool Runner does the agent loop I used to write by hand:
+//        send to Claude -> stop_reason "tool_use"? run the tools (each tool's
+//        run() in tools.ts), send ALL results back in one message, repeat.
+//        It stops at "end_turn" (or max_tokens, refusal...) or after
+//        MAX_TURNS requests (a safety net).
+//   3. Only if it worked: add everything new (my message, Claude's replies
+//      with their thinking blocks, tool calls, tool results) to the end of
+//      the conversation. If it broke, the conversation is left as it was.
 
 import Anthropic from "@anthropic-ai/sdk";
-import { runTool, tools } from "./tools.js";
+import { setToolCallListener, tools, type ToolCall } from "./tools.js";
+
+export type { ToolCall } from "./tools.js";
+export type Message = Anthropic.Beta.Messages.BetaMessageParam;
 
 export const MODEL = "claude-haiku-5-5";
 const MAX_TURNS = 5;
@@ -70,14 +75,6 @@ function checkPrefixUnchanged(): void {
   }
 }
 
-// One tool call, as it happened (the tests check these).
-export interface ToolCall {
-  name: string;
-  input: unknown;
-  result: string;
-  isError: boolean;
-}
-
 // What happened when I sent one message.
 export interface ExchangeResult {
   ok: boolean;          // false = it broke, and my message was NOT kept
@@ -97,81 +94,73 @@ let client: Anthropic | undefined;
 // A conversation is just the list of messages. The caller owns it and keeps
 // passing the same list, so Claude "remembers" earlier messages.
 export async function sendMessage(
-  messages: Anthropic.MessageParam[],
+  messages: Message[],
   text: string,
   options: SendOptions = {},
 ): Promise<ExchangeResult> {
   client ??= new Anthropic();
-  const before = messages.length;
-  messages.push({ role: "user", content: `${nowPrefix(options.now)}\n${text}` });
-
   const result: ExchangeResult = { ok: true, replies: [], toolCalls: [] };
+
+  // Each tool's run() reports its call here (see defineTool in tools.ts).
+  setToolCallListener((call) => {
+    result.toolCalls.push(call);
+    options.onToolCall?.(call);
+  });
+
   try {
-    await runAgentLoop(client, messages, result, options);
-  } catch (err) {
-    if (!(err instanceof Anthropic.APIError)) throw err; // a bug in my own code: show it
-    result.ok = false;
-    result.problem = `API error ${err.status}: ${err.message}`;
-  }
-
-  // A half-finished exchange would make every later call fail, so undo it.
-  if (!result.ok) messages.length = before;
-  return result;
-}
-
-// The inner loop: keeps calling Claude until it gives a normal answer.
-async function runAgentLoop(
-  client: Anthropic,
-  messages: Anthropic.MessageParam[],
-  result: ExchangeResult,
-  options: SendOptions,
-): Promise<void> {
-  for (let turn = 1; turn <= MAX_TURNS; turn++) {
     checkPrefixUnchanged();
-    const response = await client.messages.create({
+    const runner = client.beta.messages.toolRunner({
       model: MODEL,
       max_tokens: 16000,
       system: SYSTEM_PROMPT,
       tools,
-      messages,
+      // A COPY: my own `messages` only changes once the exchange has worked.
+      messages: [...messages, { role: "user", content: `${nowPrefix(options.now)}\n${text}` }],
+      max_iterations: MAX_TURNS, // at most 5 requests to Claude per message I send
+      // By default the runner keeps the conversation on Anthropic's servers for
+      // a few minutes (a beta "message thread") and sends only the new part.
+      // false = send the whole conversation each time, as before. My own
+      // `messages` stays the one complete copy of the chat.
+      thread: false,
     });
 
-    if (response.stop_reason === "end_turn") {
-      messages.push({ role: "assistant", content: response.content });
-      for (const block of response.content) {
+    // The loop body runs after each reply from Claude, before the runner
+    // sends the next request.
+    let reply: Anthropic.Beta.Messages.BetaMessage | undefined;
+    for await (const message of runner) {
+      reply = message;
+      checkPrefixUnchanged();
+    }
+    if (!reply) throw new Error("The Tool Runner finished without a reply.");
+
+    if (reply.stop_reason !== "end_turn" && reply.stop_reason !== "tool_use") {
+      // max_tokens, refusal, etc.: don't keep this exchange.
+      result.ok = false;
+      result.problem = `Stopped early: stop_reason was "${reply.stop_reason}"`;
+      return result;
+    }
+
+    // The runner's copy now holds everything new, in order: my message,
+    // Claude's replies (text, tool_use AND thinking blocks, unchanged), and
+    // the tool results. Add it to the END of my conversation: old messages
+    // are never changed, so earlier thinking blocks stay valid.
+    messages.push(...runner.params.messages.slice(messages.length));
+
+    if (reply.stop_reason === "end_turn") {
+      for (const block of reply.content) {
         if (block.type === "text") result.replies.push(block.text);
       }
-      return;
+    } else {
+      // Still asking for tools after MAX_TURNS requests. The runner already
+      // sent the last tool results, so the conversation is valid: keep it.
+      result.problem = `Stopped after ${MAX_TURNS} turns without a final answer`;
     }
-
-    if (response.stop_reason === "tool_use") {
-      // Keep Claude's full reply (including the tool_use blocks) in the conversation.
-      messages.push({ role: "assistant", content: response.content });
-      const toolResults: Anthropic.ToolResultBlockParam[] = [];
-      for (const block of response.content) {
-        if (block.type !== "tool_use") continue;
-        const toolResult = await runTool(block);
-        toolResults.push(toolResult);
-        const call: ToolCall = {
-          name: block.name,
-          input: block.input,
-          result: String(toolResult.content),
-          isError: toolResult.is_error === true,
-        };
-        result.toolCalls.push(call);
-        options.onToolCall?.(call);
-      }
-      // All tool results go back together, in ONE user message.
-      messages.push({ role: "user", content: toolResults });
-      continue;
-    }
-
-    // max_tokens, refusal, etc.: don't run anything, just report it.
+  } catch (err) {
+    if (!(err instanceof Anthropic.APIError)) throw err; // a bug in my own code: show it
     result.ok = false;
-    result.problem = `Stopped early: stop_reason was "${response.stop_reason}"`;
-    return;
+    result.problem = `API error ${err.status}: ${err.message}`;
+  } finally {
+    setToolCallListener(undefined);
   }
-
-  // The tool results are complete, so the conversation is still valid: keep it.
-  result.problem = `Stopped after ${MAX_TURNS} turns without a final answer`;
+  return result;
 }

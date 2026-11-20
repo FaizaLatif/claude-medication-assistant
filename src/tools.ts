@@ -8,13 +8,15 @@
 //   update_profile     change my name, allergies and notes
 //   export_history     write a Markdown summary for family or a doctor
 //
-// Each tool has two halves:
-//   1. A definition (name + description + JSON schema) that we SEND to Claude,
-//      so it knows the tool exists and what to fill in.
-//   2. A function that RUNS on your computer when Claude asks to use it.
+// Each tool is made with betaZodTool() from the SDK, which bundles:
+//   - name + description           -> sent to Claude
+//   - inputSchema (a Zod schema)   -> turned into the JSON schema sent to Claude,
+//                                     AND used to check Claude's input before run()
+//   - run(input)                   -> the code that runs on my computer
+// The SDK's Tool Runner (in agent.ts) calls run() for me: no switch by tool name.
 
 import { randomUUID } from "node:crypto";
-import type Anthropic from "@anthropic-ai/sdk";
+import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
 import {
   loadMedications, loadProfile, loadSettings, saveMedications, saveProfile,
@@ -23,255 +25,41 @@ import {
 import { exportHistory } from "./export.js";
 
 // ===========================================================================
-// 1. The definitions sent to Claude
+// 1. The input schemas (Zod): the ONE place each tool's fields are written
 // ===========================================================================
-// strict: true means Claude's input is guaranteed to match the schema.
-// Strict mode rules:
-//   - every object needs additionalProperties: false
-//   - fields not listed in "required" are optional (max 24 optional fields
-//     across all strict tools in one request)
-//   - fields that allow null ("type": [..., "null"]) count as union types
-//     (max 16 across all strict tools in one request)
-//   - number limits like minimum/maximum are NOT supported, so "1-24" is
-//     written in the description and checked by zod below instead.
+// .describe() = the field description Claude sees.
+// Checks like .min(1), .max(24), .regex() and .refine() are NOT sent to Claude
+// (strict mode doesn't support them, see toStrictSchema below). Zod still
+// checks them when Claude's input arrives; if one fails, Claude gets an error
+// result and can fix the input.
+
+const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/; // "00:00" to "23:59"
+const isoDate = () => z.iso.date().describe("YYYY-MM-DD");
 
 // The medicine fields, written once and shared by add_medication (all
 // required) and update_medication (all optional).
-const medicationFieldSchemas = {
-  name: { type: "string", description: "Medication name, e.g. \"Brufen\"" },
-  dose: { type: "string", description: "Dose exactly as prescribed, e.g. \"400 mg\"" },
-  timing_type: {
-    type: "string",
-    enum: ["times_of_day", "every_x_hours", "when_needed"],
-  },
-  times_of_day: {
-    type: ["array", "null"],
-    items: { type: "string", enum: ["morning", "lunch", "evening", "bedtime"] },
-    description: "Use when timing_type is times_of_day, otherwise null",
-  },
-  every_hours: {
-    type: ["integer", "null"],
-    description: "1 to 24. Use when timing_type is every_x_hours, otherwise null",
-  },
-  first_dose_time: {
-    type: ["string", "null"],
-    description:
+const MedicationFields = z.object({
+  name: z.string().min(1).describe("Medication name, e.g. \"Brufen\""),
+  dose: z.string().min(1).describe("Dose exactly as prescribed, e.g. \"400 mg\""),
+  timing_type: z.enum(["times_of_day", "every_x_hours", "when_needed"]),
+  times_of_day: z.array(z.enum(["morning", "lunch", "evening", "bedtime"])).nullable()
+    .describe("Use when timing_type is times_of_day, otherwise null"),
+  every_hours: z.int().min(1).max(24).nullable()
+    .describe("1 to 24. Use when timing_type is every_x_hours, otherwise null"),
+  first_dose_time: z.string().regex(HH_MM, "must be HH:MM, e.g. \"09:00\"").nullable()
+    .describe(
       "HH:MM (24-hour) of the first dose on start_date. Use when timing_type is " +
       "every_x_hours; null if not known yet, or if timing_type is something else",
-  },
-  with_food: {
-    type: "string",
-    enum: ["with_food", "without_food", "not_specified"],
-    description: "Only what the doctor or leaflet said. If nothing was said, not_specified",
-  },
-  start_date: { type: "string", format: "date", description: "YYYY-MM-DD" },
-  duration_days: {
-    type: ["integer", "null"],
-    description: "Number of days to take it, or null if ongoing",
-  },
-  reason: { type: ["string", "null"], description: "What it is for, or null if unknown" },
-  prescribed_by: {
-    type: ["string", "null"],
-    description:
-      "Who prescribed it, e.g. \"Dentist\", \"Dr. Silva (cardiologist)\" or " +
-      "\"Self / over the counter\". null if the user didn't say",
-  },
-} as const;
-
-export const addMedicationTool: Anthropic.Tool = {
-  name: "add_medication",
-  description:
-    "Save a NEW medication to the user's list. Only call this when the name, dose, " +
-    "timing and start date are all known, and the user has confirmed the summary. " +
-    "Never guess a dose: if the user did not say it, ask them instead of calling this tool.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    properties: medicationFieldSchemas,
-    required: Object.keys(medicationFieldSchemas),
-    additionalProperties: false,
-  },
-};
-
-export const listMedicationsTool: Anthropic.Tool = {
-  name: "list_medications",
-  description:
-    "List the user's saved medications with their ids. Call this to find the id of " +
-    "the medicine the user means before updating or stopping it.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    properties: {
-      status: {
-        type: "string",
-        enum: ["current", "stopped", "all"],
-        description: "Which medicines to list. Defaults to current.",
-      },
-    },
-    required: [],
-    additionalProperties: false,
-  },
-};
-
-export const updateMedicationTool: Anthropic.Tool = {
-  name: "update_medication",
-  description:
-    "Fix a mistake in a saved medication. Send the id and ONLY the fields that change. " +
-    "A field left out stays as it is; a field set to null is cleared. " +
-    "Get the id from list_medications. Never guess a dose.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    properties: {
-      id: { type: "string", description: "The id from list_medications" },
-      ...medicationFieldSchemas,
-    },
-    required: ["id"],
-    additionalProperties: false,
-  },
-};
-
-export const stopMedicationTool: Anthropic.Tool = {
-  name: "stop_medication",
-  description:
-    "Mark a medication as stopped. It stays in the history; nothing is deleted. " +
-    "Only call this when you know the date it was stopped and the reason. " +
-    "Get the id from list_medications.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    properties: {
-      id: { type: "string", description: "The id from list_medications" },
-      stop_date: { type: "string", format: "date", description: "YYYY-MM-DD" },
-      stop_reason: { type: "string", description: "Why it was stopped, in the user's words" },
-    },
-    required: ["id", "stop_date", "stop_reason"],
-    additionalProperties: false,
-  },
-};
-
-export const getScheduleTool: Anthropic.Tool = {
-  name: "get_schedule",
-  description:
-    "Get what the user takes on one day: doses sorted by clock time, medicines taken " +
-    "only if needed, and every_x_hours medicines whose first dose time is unknown. " +
-    "Only current medicines active on that day are included. Use this for any " +
-    "question about when to take something.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    properties: {
-      date: { type: "string", format: "date", description: "YYYY-MM-DD" },
-    },
-    required: ["date"],
-    additionalProperties: false,
-  },
-};
-
-export const getProfileTool: Anthropic.Tool = {
-  name: "get_profile",
-  description:
-    "Read the user's profile: their name, allergies and personal notes. Call this " +
-    "for any question about who the user is or what they are allergic to.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    properties: {},
-    required: [],
-    additionalProperties: false,
-  },
-};
-
-export const updateProfileTool: Anthropic.Tool = {
-  name: "update_profile",
-  description:
-    "Change the user's profile: their name, allergies and personal notes. Send only " +
-    "what changes. Returns the whole updated profile. " +
-    "Only remove an allergy after the user has confirmed it.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    properties: {
-      name: { type: "string", description: "The user's name" },
-      add_allergies: {
-        type: "array", items: { type: "string" },
-        description: "Allergies to add, e.g. [\"penicillin\"]",
-      },
-      remove_allergies: {
-        type: "array", items: { type: "string" },
-        description: "Allergies to remove, exactly as listed in the profile",
-      },
-      allergy_status: {
-        type: "string",
-        enum: ["none_known", "unknown"],
-        description:
-          "none_known when the user says they have no known allergies (only allowed " +
-          "when no allergies are listed). Adding an allergy sets the status automatically.",
-      },
-      add_notes: {
-        type: "array", items: { type: "string" },
-        description: "Notes to add, e.g. [\"Has trouble swallowing large tablets\"]",
-      },
-      remove_notes: {
-        type: "array", items: { type: "string" },
-        description: "Notes to remove, exactly as listed in the profile",
-      },
-    },
-    required: [],
-    additionalProperties: false,
-  },
-};
-
-export const exportHistoryTool: Anthropic.Tool = {
-  name: "export_history",
-  description:
-    "Write the user's medication history to a Markdown file and return its path. " +
-    "family: name, allergies, current medicines and when to take them. " +
-    "doctor: profile, allergies, current medicines with start date and prescriber, " +
-    "then past medicines with dates and why they were stopped.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    properties: {
-      audience: { type: "string", enum: ["family", "doctor"] },
-      language: { type: "string", enum: ["en", "pt"], description: "en = English, pt = Portuguese" },
-    },
-    required: ["audience", "language"],
-    additionalProperties: false,
-  },
-};
-
-// agent.ts sends this whole list to Claude on every request.
-export const tools: Anthropic.Tool[] = [
-  addMedicationTool,
-  listMedicationsTool,
-  updateMedicationTool,
-  stopMedicationTool,
-  getScheduleTool,
-  getProfileTool,
-  updateProfileTool,
-  exportHistoryTool,
-];
-
-// ===========================================================================
-// 2. A second check in our own code (zod)
-// ===========================================================================
-// Strict mode checks the shape. Zod also checks the rules strict mode can't.
-
-const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/; // "00:00" to "23:59"
-
-const MedicationFields = z.object({
-  name: z.string().min(1),
-  dose: z.string().min(1),
-  timing_type: z.enum(["times_of_day", "every_x_hours", "when_needed"]),
-  times_of_day: z.array(z.enum(["morning", "lunch", "evening", "bedtime"])).nullable(),
-  every_hours: z.int().min(1).max(24).nullable(),
-  first_dose_time: z.string().regex(HH_MM, "must be HH:MM, e.g. \"09:00\"").nullable(),
-  with_food: z.enum(["with_food", "without_food", "not_specified"]),
-  start_date: z.iso.date(),
-  duration_days: z.int().min(1).nullable(),
-  reason: z.string().nullable(),
-  prescribed_by: z.string().min(1).nullable(),
+    ),
+  with_food: z.enum(["with_food", "without_food", "not_specified"])
+    .describe("Only what the doctor or leaflet said. If nothing was said, not_specified"),
+  start_date: isoDate(),
+  duration_days: z.int().min(1).nullable().describe("Number of days to take it, or null if ongoing"),
+  reason: z.string().nullable().describe("What it is for, or null if unknown"),
+  prescribed_by: z.string().min(1).nullable().describe(
+    "Who prescribed it, e.g. \"Dentist\", \"Dr. Silva (cardiologist)\" or " +
+    "\"Self / over the counter\". null if the user didn't say",
+  ),
 });
 
 // The timing fields must match timing_type. Used for new AND updated medicines,
@@ -293,39 +81,50 @@ const CheckedMedicationFields = MedicationFields
     message: "first_dose_time must be null unless timing_type is every_x_hours",
   });
 
+const idField = () => z.string().describe("The id from list_medications");
+
 const ListInput = z.object({
-  status: z.enum(["current", "stopped", "all"]).optional(),
+  status: z.enum(["current", "stopped", "all"]).optional()
+    .describe("Which medicines to list. Defaults to current."),
 });
 
-// .partial() makes every field optional: Claude sends only what changes.
-const UpdateInput = MedicationFields.partial().extend({ id: z.string() });
+// id first, then every medicine field made optional: Claude sends only what changes.
+// (The timing rules are checked in updateMedication, on the merged result.)
+const UpdateInput = z.object({ id: idField() }).extend(MedicationFields.partial().shape);
 
-const ScheduleInput = z.object({ date: z.iso.date() });
+const StopInput = z.object({
+  id: idField(),
+  stop_date: isoDate(),
+  stop_reason: z.string().min(1).describe("Why it was stopped, in the user's words"),
+});
 
-const ProfileList = z.array(z.string().trim().min(1)).optional();
+const ScheduleInput = z.object({ date: isoDate() });
+
+const ProfileInput = z.object({});
+
+const profileList = (description: string) =>
+  z.array(z.string().trim().min(1)).optional().describe(description);
 const UpdateProfileInput = z.object({
-  name: z.string().trim().min(1).optional(),
-  add_allergies: ProfileList,
-  remove_allergies: ProfileList,
-  allergy_status: z.enum(["none_known", "unknown"]).optional(),
-  add_notes: ProfileList,
-  remove_notes: ProfileList,
+  name: z.string().trim().min(1).optional().describe("The user's name"),
+  add_allergies: profileList("Allergies to add, e.g. [\"penicillin\"]"),
+  remove_allergies: profileList("Allergies to remove, exactly as listed in the profile"),
+  allergy_status: z.enum(["none_known", "unknown"]).optional().describe(
+    "none_known when the user says they have no known allergies (only allowed " +
+    "when no allergies are listed). Adding an allergy sets the status automatically.",
+  ),
+  add_notes: profileList("Notes to add, e.g. [\"Has trouble swallowing large tablets\"]"),
+  remove_notes: profileList("Notes to remove, exactly as listed in the profile"),
 });
 
 const ExportInput = z.object({
   audience: z.enum(["family", "doctor"]),
-  language: z.enum(["en", "pt"]),
-});
-
-const StopInput = z.object({
-  id: z.string(),
-  stop_date: z.iso.date(),
-  stop_reason: z.string().min(1),
+  language: z.enum(["en", "pt"]).describe("en = English, pt = Portuguese"),
 });
 
 // ===========================================================================
-// 3. The functions that run when Claude calls a tool
+// 2. The functions that run when Claude calls a tool
 // ===========================================================================
+// The input arrives already checked by Zod, with the right types.
 
 // end_date = the LAST day you take it. "4 days starting 17 Nov" means the
 // 17th, 18th, 19th and 20th, so we add (duration_days - 1).
@@ -345,13 +144,12 @@ function findById(all: Medication[], id: string): Medication {
   return medication;
 }
 
-async function addMedication(input: unknown): Promise<Medication> {
-  const parsed = CheckedMedicationFields.parse(input); // throws if something is wrong
+async function addMedication(input: z.infer<typeof CheckedMedicationFields>): Promise<Medication> {
   const medication: Medication = {
     id: randomUUID(),
     status: "current",
-    ...parsed,
-    end_date: calculateEndDate(parsed.start_date, parsed.duration_days),
+    ...input,
+    end_date: calculateEndDate(input.start_date, input.duration_days),
   };
   const all = await loadMedications();
   all.push(medication);
@@ -359,14 +157,12 @@ async function addMedication(input: unknown): Promise<Medication> {
   return medication;
 }
 
-async function listMedications(input: unknown): Promise<Medication[]> {
-  const { status = "current" } = ListInput.parse(input);
+async function listMedications({ status = "current" }: z.infer<typeof ListInput>): Promise<Medication[]> {
   const all = await loadMedications();
   return status === "all" ? all : all.filter((m) => m.status === status);
 }
 
-async function updateMedication(input: unknown): Promise<Medication> {
-  const { id, ...changes } = UpdateInput.parse(input);
+async function updateMedication({ id, ...changes }: z.infer<typeof UpdateInput>): Promise<Medication> {
   const all = await loadMedications();
   const existing = findById(all, id);
 
@@ -388,8 +184,7 @@ async function updateMedication(input: unknown): Promise<Medication> {
   return updated;
 }
 
-async function stopMedication(input: unknown): Promise<Medication> {
-  const { id, stop_date, stop_reason } = StopInput.parse(input);
+async function stopMedication({ id, stop_date, stop_reason }: z.infer<typeof StopInput>): Promise<Medication> {
   const all = await loadMedications();
   const existing = findById(all, id);
 
@@ -438,8 +233,7 @@ function intervalDoseTimes(m: Medication, date: string): string[] {
   return times;
 }
 
-async function getSchedule(input: unknown) {
-  const { date } = ScheduleInput.parse(input);
+async function getSchedule({ date }: z.infer<typeof ScheduleInput>) {
   const settings = await loadSettings();
 
   // Only current medicines that are active on this day.
@@ -489,8 +283,9 @@ async function getSchedule(input: unknown) {
 // Compare ignoring upper/lower case: "Penicillin" and "penicillin" are the same.
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
-async function updateProfile(input: unknown): Promise<{ profile: Profile; not_found: string[] }> {
-  const changes = UpdateProfileInput.parse(input);
+async function updateProfile(
+  changes: z.infer<typeof UpdateProfileInput>,
+): Promise<{ profile: Profile; not_found: string[] }> {
   const profile = await loadProfile();
   const notFound: string[] = [];
 
@@ -529,30 +324,186 @@ async function updateProfile(input: unknown): Promise<{ profile: Profile; not_fo
   return { profile, not_found: notFound };
 }
 
-// The loop in agent.ts calls this with whatever tool Claude picked.
-// It always returns a tool_result. If something goes wrong, is_error: true
-// tells Claude it failed, so it can fix the input or tell the user.
-export async function runTool(block: Anthropic.ToolUseBlock): Promise<Anthropic.ToolResultBlockParam> {
-  try {
-    let result: unknown;
-    switch (block.name) {
-      case "add_medication":    result = await addMedication(block.input); break;
-      case "list_medications":  result = await listMedications(block.input); break;
-      case "update_medication": result = await updateMedication(block.input); break;
-      case "stop_medication":   result = await stopMedication(block.input); break;
-      case "get_schedule":      result = await getSchedule(block.input); break;
-      case "get_profile":       result = await loadProfile(); break;
-      case "update_profile":    result = await updateProfile(block.input); break;
-      case "export_history": {
-        const { audience, language } = ExportInput.parse(block.input);
-        result = await exportHistory(audience, language);
-        break;
-      }
-      default: throw new Error(`Unknown tool: ${block.name}`);
-    }
-    return { type: "tool_result", tool_use_id: block.id, content: JSON.stringify(result) };
-  } catch (err) {
-    const message = err instanceof z.ZodError ? z.prettifyError(err) : String(err);
-    return { type: "tool_result", tool_use_id: block.id, content: message, is_error: true };
-  }
+// ===========================================================================
+// 3. The tool definitions
+// ===========================================================================
+
+// Every tool call and its result is reported here, so the chat can print it
+// and the tests can record it. agent.ts sets it for each message I send.
+export interface ToolCall {
+  name: string;
+  input: unknown;
+  result: string;
+  isError: boolean;
 }
+let reportToolCall: ((call: ToolCall) => void) | undefined;
+export function setToolCallListener(listener: ((call: ToolCall) => void) | undefined): void {
+  reportToolCall = listener;
+}
+
+// The JSON schema Zod makes is not quite what strict mode accepts, so we clean it:
+//   - drop the checks strict mode doesn't support (minimum, maximum, minLength,
+//     pattern). Zod still checks them on the way in.
+//   - write "string or null" as type: ["string", "null"] (Zod writes anyOf: [...])
+//   - every object gets additionalProperties: false and a required list
+// The result is exactly the JSON schema these tools had before the Tool Runner.
+const UNSUPPORTED = ["$schema", "minimum", "maximum", "minLength", "maxLength", "pattern"];
+type JsonSchema = Record<string, unknown>;
+function toStrictSchema(schema: JsonSchema): JsonSchema {
+  const anyOf = schema.anyOf as JsonSchema[] | undefined;
+  if (anyOf?.length === 2 && anyOf.some((s) => s.type === "null")) {
+    const { anyOf: _, ...rest } = schema;
+    const other = toStrictSchema(anyOf.find((s) => s.type !== "null")!);
+    return { ...other, ...rest, type: [other.type, "null"] };
+  }
+  const out: JsonSchema = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (UNSUPPORTED.includes(key)) continue;
+    if (key === "properties") {
+      out.properties = Object.fromEntries(
+        Object.entries(value as Record<string, JsonSchema>).map(([k, v]) => [k, toStrictSchema(v)]),
+      );
+    } else if (key === "items") {
+      out.items = toStrictSchema(value as JsonSchema);
+    } else {
+      out[key] = value;
+    }
+  }
+  if (out.type === "object") {
+    out.required ??= [];
+    out.additionalProperties = false;
+  }
+  return out;
+}
+
+// The Tool Runner runs all the tool calls in one reply AT THE SAME TIME.
+// My tools read a JSON file, change it and write it back, so two at once
+// could lose a change (two add_medication calls would both read the old
+// list, and the second save would wipe out the first). So they wait in a
+// queue and run one at a time, in the order Claude asked for them.
+let queue: Promise<unknown> = Promise.resolve();
+function oneAtATime<T>(task: () => Promise<T>): Promise<T> {
+  const result = queue.then(task);
+  queue = result.catch(() => {}); // a failed tool must not block the next one
+  return result;
+}
+
+// Our version of betaZodTool: the same, plus strict mode, the cleaned schema,
+// readable Zod errors, one-at-a-time, and reporting each call. run() returns
+// any value; it's sent to Claude as JSON. If run() throws, the Tool Runner
+// sends Claude an is_error result with the message, so it can fix the input
+// or tell me.
+function defineTool<Schema extends z.ZodType<object>>(options: {
+  name: string;
+  description: string;
+  inputSchema: Schema;
+  run: (input: z.infer<Schema>) => Promise<unknown>;
+}) {
+  const { name, inputSchema, run } = options;
+  const tool = betaZodTool({
+    name,
+    description: options.description,
+    strict: true,
+    inputSchema,
+    run: (input) => oneAtATime(async () => {
+      try {
+        const result = JSON.stringify(await run(input));
+        reportToolCall?.({ name, input, result, isError: false });
+        return result;
+      } catch (err) {
+        const message =
+          err instanceof z.ZodError ? z.prettifyError(err) : err instanceof Error ? err.message : String(err);
+        reportToolCall?.({ name, input, result: `Error: ${message}`, isError: true });
+        throw new Error(message); // the Tool Runner sends Claude "Error: <message>"
+      }
+    }),
+  });
+  return {
+    ...tool,
+    // The cleaned schema (see toStrictSchema) instead of Zod's raw one.
+    input_schema: toStrictSchema(z.toJSONSchema(inputSchema, { reused: "inline" })),
+    // Zod checks the input BEFORE run(). Make those errors readable too, and report them.
+    parse: (input: unknown) => {
+      const parsed = inputSchema.safeParse(input);
+      if (parsed.success) return parsed.data;
+      const message = z.prettifyError(parsed.error);
+      reportToolCall?.({ name, input, result: `Error: ${message}`, isError: true });
+      throw new Error(message);
+    },
+  } as typeof tool;
+}
+
+export const tools = [
+  defineTool({
+    name: "add_medication",
+    description:
+      "Save a NEW medication to the user's list. Only call this when the name, dose, " +
+      "timing and start date are all known, and the user has confirmed the summary. " +
+      "Never guess a dose: if the user did not say it, ask them instead of calling this tool.",
+    inputSchema: CheckedMedicationFields,
+    run: addMedication,
+  }),
+  defineTool({
+    name: "list_medications",
+    description:
+      "List the user's saved medications with their ids. Call this to find the id of " +
+      "the medicine the user means before updating or stopping it.",
+    inputSchema: ListInput,
+    run: listMedications,
+  }),
+  defineTool({
+    name: "update_medication",
+    description:
+      "Fix a mistake in a saved medication. Send the id and ONLY the fields that change. " +
+      "A field left out stays as it is; a field set to null is cleared. " +
+      "Get the id from list_medications. Never guess a dose.",
+    inputSchema: UpdateInput,
+    run: updateMedication,
+  }),
+  defineTool({
+    name: "stop_medication",
+    description:
+      "Mark a medication as stopped. It stays in the history; nothing is deleted. " +
+      "Only call this when you know the date it was stopped and the reason. " +
+      "Get the id from list_medications.",
+    inputSchema: StopInput,
+    run: stopMedication,
+  }),
+  defineTool({
+    name: "get_schedule",
+    description:
+      "Get what the user takes on one day: doses sorted by clock time, medicines taken " +
+      "only if needed, and every_x_hours medicines whose first dose time is unknown. " +
+      "Only current medicines active on that day are included. Use this for any " +
+      "question about when to take something.",
+    inputSchema: ScheduleInput,
+    run: getSchedule,
+  }),
+  defineTool({
+    name: "get_profile",
+    description:
+      "Read the user's profile: their name, allergies and personal notes. Call this " +
+      "for any question about who the user is or what they are allergic to.",
+    inputSchema: ProfileInput,
+    run: loadProfile,
+  }),
+  defineTool({
+    name: "update_profile",
+    description:
+      "Change the user's profile: their name, allergies and personal notes. Send only " +
+      "what changes. Returns the whole updated profile. " +
+      "Only remove an allergy after the user has confirmed it.",
+    inputSchema: UpdateProfileInput,
+    run: updateProfile,
+  }),
+  defineTool({
+    name: "export_history",
+    description:
+      "Write the user's medication history to a Markdown file and return its path. " +
+      "family: name, allergies, current medicines and when to take them. " +
+      "doctor: profile, allergies, current medicines with start date and prescriber, " +
+      "then past medicines with dates and why they were stopped.",
+    inputSchema: ExportInput,
+    run: ({ audience, language }) => exportHistory(audience, language),
+  }),
+];

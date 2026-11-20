@@ -7,14 +7,13 @@
 // The automated tests (tests/run.ts) use the same sendMessage(), with
 // scripted messages instead of the keyboard.
 
-import type Anthropic from "@anthropic-ai/sdk";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { SYSTEM_PROMPT, sendMessage, type ToolCall } from "./agent.js";
+import { SYSTEM_PROMPT, sendMessage, type Message, type ToolCall } from "./agent.js";
 import { tools } from "./tools.js";
 
 // ONE conversation for the whole program, so Claude "remembers".
-const messages: Anthropic.MessageParam[] = [];
+const messages: Message[] = [];
 
 function printToolCall(call: ToolCall): void {
   console.log(`  [tool call] ${call.name}`, JSON.stringify(call.input));
