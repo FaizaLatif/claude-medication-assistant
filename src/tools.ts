@@ -499,7 +499,8 @@ export const tools = [
   defineTool({
     name: "export_history",
     description:
-      "Write the user's medication history to a Markdown file and return its path. " +
+      "Write the user's medication history to a PDF file (or a Markdown file if the PDF " +
+      "can't be made) and return its path, its format and any warnings. This can take a minute. " +
       "family: name, allergies, current medicines and when to take them. " +
       "doctor: profile, allergies, current medicines with start date and prescriber, " +
       "then past medicines with dates and why they were stopped.",

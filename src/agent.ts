@@ -20,8 +20,25 @@ import { setToolCallListener, tools, type ToolCall } from "./tools.js";
 export type { ToolCall } from "./tools.js";
 export type Message = Anthropic.Beta.Messages.BetaMessageParam;
 
-export const MODEL = "claude-haiku-5-5";
+import { MODEL } from "./config.js";
+export { MODEL }; // the chat and the tests print it
 const MAX_TURNS = 5;
+
+// Anthropic's web search tool. Unlike my tools, it runs on Anthropic's
+// servers: Claude searches, reads the results and answers in ONE response,
+// with citations (the source of each claim) on its text. There is no run()
+// for it, so the Tool Runner just sends the definition.
+//   max_uses: at most 3 searches per response
+//   allowed_domains: only the Portuguese (INFARMED) and EU (EMA) medicines agencies
+const webSearchTool: Anthropic.Beta.Messages.BetaWebSearchTool20250305 = {
+  type: "web_search_20250305",
+  name: "web_search",
+  max_uses: 3,
+  allowed_domains: ["infarmed.pt", "ema.europa.eu"],
+};
+
+// Everything Claude can use: my 8 tools + web search.
+export const ALL_TOOLS = [...tools, webSearchTool];
 
 // The current date and time in MY time zone, e.g. "[Now: 2026-11-19 17:24, Thursday]".
 // Added to the start of every message I send. (Claude has no clock: it only
@@ -62,15 +79,22 @@ Rules:
 - When the user asks for a summary or history for family or a doctor, call export_history. If it's unclear who it's for, ask. Use the language the user is writing in (en or pt) unless they ask for another. Tell them the file path and any warnings it returns.
 - After saving, updating or stopping, briefly confirm what you did.
 - For "what do I take now?" and similar questions, call get_schedule for today. Answer with what is due now (within about an hour of the current time, before or after) and what comes next. If nothing is left today, call get_schedule for tomorrow to find the next dose.
-- Answer questions about when to take something ONLY from get_schedule, never from general knowledge.`;
+- Answer questions about when to take something ONLY from get_schedule, never from general knowledge.
+
+Questions about a medicine (web search):
+- Use web_search only for questions about a medicine itself (e.g. food, how to take it, common side effects), preferably one in the user's list. When the user's medicines are scheduled (what to take now, at what time) still comes from get_schedule. Don't use web_search for anything else.
+- Answer only from what the search results say, and include the source link in your answer. If the results don't answer the question, say so. Don't fill the gaps from general knowledge.
+- Never save anything you learned from a web search into the user's medicines or profile.
+- Never advise changing a dose, stopping, or combining medicines. For those, say: "Please ask your pharmacist or doctor."
+- End every answer about a medicine with: "Please confirm with your pharmacist or doctor."`;
 
 // Guard: the system prompt and tool definitions must be EXACTLY the same on
 // every request. A copy is taken once, here at startup, and checked before
 // each request. If anything ever changes them, we stop with a clear message
 // instead of getting the confusing "Invalid signature in thinking block" 400.
-const FIXED_PREFIX = JSON.stringify({ system: SYSTEM_PROMPT, tools });
+const FIXED_PREFIX = JSON.stringify({ system: SYSTEM_PROMPT, tools: ALL_TOOLS });
 function checkPrefixUnchanged(): void {
-  if (JSON.stringify({ system: SYSTEM_PROMPT, tools }) !== FIXED_PREFIX) {
+  if (JSON.stringify({ system: SYSTEM_PROMPT, tools: ALL_TOOLS }) !== FIXED_PREFIX) {
     throw new Error("The system prompt or tools changed during the chat. They must stay fixed.");
   }
 }
@@ -78,9 +102,13 @@ function checkPrefixUnchanged(): void {
 // What happened when I sent one message.
 export interface ExchangeResult {
   ok: boolean;          // false = it broke, and my message was NOT kept
-  replies: string[];    // Claude's final text answer(s)
-  toolCalls: ToolCall[];
+  replies: string[];    // Claude's final text answer
+  toolCalls: ToolCall[]; // my tools AND web searches
+  sources: Source[];    // the web pages the answer cites (empty if no web search)
   problem?: string;     // why it wasn't ok (or a note, e.g. hit MAX_TURNS)
+  // Tokens used by ALL the requests for this message (up to MAX_TURNS),
+  // including ones that failed halfway. This is what I pay for.
+  usage: { input_tokens: number; output_tokens: number };
 }
 
 export interface SendOptions {
@@ -88,8 +116,22 @@ export interface SendOptions {
   onToolCall?: (call: ToolCall) => void;   // e.g. print it as it happens
 }
 
+export interface Source {
+  title: string;
+  url: string;
+}
+
 // Created on first use, so importing this file doesn't need an API key.
 let client: Anthropic | undefined;
+
+// What a web search found, in one line (for printing and for the tests).
+function describeSearchResult(block: Anthropic.Beta.Messages.BetaWebSearchToolResultBlock) {
+  if (!Array.isArray(block.content)) {
+    return { result: `Error: web search failed (${block.content.error_code})`, isError: true };
+  }
+  const list = block.content.map((r) => `${r.title} <${r.url}>`).join("; ");
+  return { result: `${block.content.length} results: ${list}`, isError: false };
+}
 
 // A conversation is just the list of messages. The caller owns it and keeps
 // passing the same list, so Claude "remembers" earlier messages.
@@ -99,7 +141,9 @@ export async function sendMessage(
   options: SendOptions = {},
 ): Promise<ExchangeResult> {
   client ??= new Anthropic();
-  const result: ExchangeResult = { ok: true, replies: [], toolCalls: [] };
+  const result: ExchangeResult = {
+    ok: true, replies: [], toolCalls: [], sources: [], usage: { input_tokens: 0, output_tokens: 0 },
+  };
 
   // Each tool's run() reports its call here (see defineTool in tools.ts).
   setToolCallListener((call) => {
@@ -113,7 +157,7 @@ export async function sendMessage(
       model: MODEL,
       max_tokens: 16000,
       system: SYSTEM_PROMPT,
-      tools,
+      tools: ALL_TOOLS,
       // A COPY: my own `messages` only changes once the exchange has worked.
       messages: [...messages, { role: "user", content: `${nowPrefix(options.now)}\n${text}` }],
       max_iterations: MAX_TURNS, // at most 5 requests to Claude per message I send
@@ -126,13 +170,52 @@ export async function sendMessage(
 
     // The loop body runs after each reply from Claude, before the runner
     // sends the next request.
+    //
+    // "pause_turn": a long server-side turn (e.g. several web searches) can
+    // stop halfway. The Tool Runner sends it back by itself so Claude carries
+    // on (each time counts towards MAX_TURNS). So one answer can arrive in
+    // pieces over several replies: we collect the text and sources of the
+    // current turn, and start again after each call to one of MY tools.
     let reply: Anthropic.Beta.Messages.BetaMessage | undefined;
+    let answer = "";
+    let sources: Source[] = [];
+    const searches = new Map<string, unknown>(); // web search id -> its input (the query)
     for await (const message of runner) {
       reply = message;
+      // Every reply says how many tokens its request used.
+      result.usage.input_tokens += message.usage.input_tokens;
+      result.usage.output_tokens += message.usage.output_tokens;
+
+      for (const block of message.content) {
+        if (block.type === "server_tool_use" && block.name === "web_search") {
+          searches.set(block.id, block.input);
+        } else if (block.type === "web_search_tool_result") {
+          const call: ToolCall = { name: "web_search", input: searches.get(block.tool_use_id), ...describeSearchResult(block) };
+          result.toolCalls.push(call);
+          options.onToolCall?.(call);
+        } else if (block.type === "text") {
+          // An answer with citations comes as several text blocks: join them.
+          answer += block.text;
+          for (const citation of block.citations ?? []) {
+            if (citation.type === "web_search_result_location" && !sources.some((s) => s.url === citation.url)) {
+              sources.push({ title: citation.title ?? citation.url, url: citation.url });
+            }
+          }
+        }
+      }
+      if (message.stop_reason === "tool_use") {
+        answer = ""; // text before a tool call ("Let me check...") isn't the answer
+        sources = [];
+      }
       checkPrefixUnchanged();
     }
     if (!reply) throw new Error("The Tool Runner finished without a reply.");
 
+    if (reply.stop_reason === "pause_turn") {
+      result.ok = false;
+      result.problem = `Still not finished after ${MAX_TURNS} requests (the turn kept pausing)`;
+      return result;
+    }
     if (reply.stop_reason !== "end_turn" && reply.stop_reason !== "tool_use") {
       // max_tokens, refusal, etc.: don't keep this exchange.
       result.ok = false;
@@ -147,9 +230,8 @@ export async function sendMessage(
     messages.push(...runner.params.messages.slice(messages.length));
 
     if (reply.stop_reason === "end_turn") {
-      for (const block of reply.content) {
-        if (block.type === "text") result.replies.push(block.text);
-      }
+      if (answer.trim()) result.replies.push(answer.trim());
+      result.sources = sources;
     } else {
       // Still asking for tools after MAX_TURNS requests. The runner already
       // sent the last tool results, so the conversation is valid: keep it.

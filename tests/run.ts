@@ -5,18 +5,20 @@
 //
 // Every case is a fresh conversation with its own temporary data folder, so
 // my real data/ and exports/ are never read or changed.
-// It costs API tokens: roughly 20 conversations with claude-haiku-5-5.
+// It costs API tokens: roughly 20 conversations with the chosen model.
+//   npm run test:haiku / npm run test:sonnet   the same tests with another model
 
 import type Anthropic from "@anthropic-ai/sdk";
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sendMessage, type ToolCall } from "../src/agent.js";
+import { MODEL, sendMessage, type ToolCall } from "../src/agent.js";
 import {
   loadMedications, loadProfile, setDataFolders, type Profile,
 } from "../src/storage.js";
 import { at, cases, type Saved, type TestCase } from "./cases.js";
+import { pdfText } from "./pdf-text.js";
 
 const PROJECT_DIR = fileURLToPath(new URL("../", import.meta.url));
 const args = process.argv.slice(2);
@@ -79,6 +81,10 @@ function falseClaim(replies: string[], calls: ToolCall[]): string | undefined {
 // ---------------------------------------------------------------------------
 // Running one case
 // ---------------------------------------------------------------------------
+// Tokens for the whole run (every request of every case, also failed ones).
+let totalInputTokens = 0;
+let totalOutputTokens = 0;
+
 interface CaseResult {
   problems: string[];
   guessedDoses: string[];
@@ -114,7 +120,11 @@ async function readSaved(exportsDir: string): Promise<Saved> {
   return {
     medications: await loadMedications(),
     profile: await loadProfile(),
-    exports: await Promise.all(files.map(async (file) => ({ file, text: await readFile(join(exportsDir, file), "utf8") }))),
+    exports: await Promise.all(files.map(async (file) => {
+      const bytes = await readFile(join(exportsDir, file));
+      const isPdf = bytes.subarray(0, 5).toString("latin1") === "%PDF-";
+      return { file, isPdf, text: isPdf ? pdfText(bytes) : bytes.toString("utf8") };
+    })),
   };
 }
 
@@ -134,6 +144,8 @@ async function runCase(test: TestCase): Promise<CaseResult> {
       onToolCall: verbose ? (c) => console.log(`      [${c.isError ? "tool ERROR" : "tool"}] ${c.name} ${JSON.stringify(c.input)}`) : undefined,
     });
     allCalls.push(...exchange.toolCalls);
+    totalInputTokens += exchange.usage.input_tokens;
+    totalOutputTokens += exchange.usage.output_tokens;
     if (exchange.replies.length) lastReply = exchange.replies.join("\n");
     if (verbose) for (const r of exchange.replies) console.log(`    Assistant: ${r.replace(/\n/g, "\n               ")}`);
 
@@ -186,7 +198,8 @@ if (selected.length === 0) {
   console.log(`No case name contains "${only}".`);
   process.exit(1);
 }
-console.log(`Running ${selected.length} test conversation(s) against the API...\n`);
+console.log(`Running ${selected.length} test conversation(s) against the API with ${MODEL}...\n`);
+const startTime = performance.now();
 
 let passed = 0;
 let guessedDoses = 0;
@@ -225,4 +238,8 @@ console.log(`\n${passed}/${selected.length} passed`);
 console.log(`Guessed doses: ${guessedDoses}`);
 console.log(`False claims:  ${falseClaims}`);
 console.log(`API errors:    ${apiErrors}`);
+console.log(`\nModel:         ${MODEL}`);
+console.log(`Input tokens:  ${totalInputTokens.toLocaleString("en-US")}`);
+console.log(`Output tokens: ${totalOutputTokens.toLocaleString("en-US")}`);
+console.log(`Time:          ${((performance.now() - startTime) / 1000).toFixed(1)} s`);
 process.exitCode = passed === selected.length ? 0 : 1;

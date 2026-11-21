@@ -1,8 +1,9 @@
-// Builds the history export: a Markdown file in exports/ for family or a doctor,
-// in English or Portuguese. Used by the export_history tool in tools.ts.
-//
-// Everything here is plain code: Claude only chooses the audience and language.
-// The content comes straight from my saved data, so nothing is made up.
+// Builds the history export for family or a doctor, in English or Portuguese.
+// Used by the export_history tool in tools.ts.
+//   1. Gather my saved data HERE, in plain code, into one ready-to-print
+//      document (so nothing is made up: Claude only picks audience + language).
+//   2. Turn it into a PDF with my medication-export skill (pdf-export.ts),
+//      or, if that isn't set up or fails, into a Markdown file.
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -11,6 +12,7 @@ import {
   getExportsDir, loadMedications, loadProfile, loadSettings,
   type Medication, type Profile, type Settings,
 } from "./storage.js";
+import { makePdf } from "./pdf-export.js";
 
 export type Audience = "family" | "doctor";
 export type Language = "en" | "pt";
@@ -96,8 +98,32 @@ const TEXT = {
 type Text = (typeof TEXT)["en"];
 
 // ---------------------------------------------------------------------------
-// Small helpers
+// The export DOCUMENT: everything that goes on the page, ready to print.
+// Both outputs are made from this same object:
+//   - the PDF (sent as JSON to Claude, laid out by my medication-export skill)
+//   - the Markdown fallback (written here, no API call)
+// So both always say exactly the same thing.
 // ---------------------------------------------------------------------------
+export interface ExportTable {
+  heading: string;
+  columns: string[];
+  rows: string[][];       // every cell is text; empty values are "—"
+  empty_text: string;     // shown instead of the table when there are no rows
+}
+export interface ExportDocument {
+  audience: Audience;
+  language: Language;
+  title: string;
+  name_label: string;
+  patient_name: string;
+  generated_on_label: string;
+  generated_on: string;   // YYYY-MM-DD
+  allergies: { heading: string; items: string[] };     // "No known allergies" etc. when empty
+  notes: { heading: string; items: string[] } | null;  // doctor only
+  current_medicines: ExportTable;
+  past_medicines: ExportTable | null;                  // doctor only
+  closing_note: string | null;                         // doctor only
+}
 
 // Today in MY time zone, as "YYYY-MM-DD".
 function localToday(): string {
@@ -106,25 +132,12 @@ function localToday(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
-// Text inside a Markdown table cell can't contain "|" or line breaks.
-const cell = (value: string | null | undefined) =>
-  (value && value.trim() ? value : "—").replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
-
-function table(headers: string[], rows: (string | null)[][]): string {
-  return [
-    `| ${headers.join(" | ")} |`,
-    `| ${headers.map(() => "---").join(" | ")} |`,
-    ...rows.map((row) => `| ${row.map(cell).join(" | ")} |`),
-  ].join("\n");
-}
-
-const list = (items: string[], t: Text) =>
-  items.length ? items.map((i) => `- ${i}`).join("\n") : `- ${t.noneRecorded}`;
+const orDash = (value: string | null | undefined) => (value && value.trim() ? value.trim() : "—");
 
 // "No known allergies" (the user said so) is different from "never asked".
-function allergyList(profile: Profile, t: Text): string {
-  if (profile.allergies.length > 0) return list(profile.allergies, t);
-  return `- ${profile.allergy_status === "none_known" ? t.noKnownAllergies : t.allergiesNotRecorded}`;
+function allergyItems(profile: Profile, t: Text): string[] {
+  if (profile.allergies.length > 0) return profile.allergies;
+  return [profile.allergy_status === "none_known" ? t.noKnownAllergies : t.allergiesNotRecorded];
 }
 
 // "Morning (08:00), Bedtime (23:00)" / "Every 6 hours, first dose at 09:00" / "Only if needed"
@@ -148,73 +161,63 @@ const isPast = (m: Medication, today: string) =>
 // The day a past medicine ended: the stop date, or the planned last day.
 const endedOn = (m: Medication) => m.stop_date ?? m.end_date ?? "";
 
-// ---------------------------------------------------------------------------
-// Build the Markdown and write the file
-// ---------------------------------------------------------------------------
-export async function exportHistory(audience: Audience, language: Language) {
+async function buildDocument(audience: Audience, language: Language) {
   const t = TEXT[language];
   const today = localToday();
   const [profile, medications, settings] =
     await Promise.all([loadProfile(), loadMedications(), loadSettings()]);
+  const doctor = audience === "doctor";
 
   const current = medications.filter((m) => !isPast(m, today));
   const past = medications
     .filter((m) => isPast(m, today))
     .sort((a, b) => endedOn(b).localeCompare(endedOn(a))); // newest first
 
-  const lines: string[] = [];
-  lines.push(`# ${audience === "family" ? t.titleFamily : t.titleDoctor}`, "");
-  lines.push(`**${t.name}:** ${profile.name ?? t.notRecorded}  `);
-  lines.push(`**${t.generatedOn}:** ${today}`, "");
-
-  lines.push(`## ${t.allergies}`, "", allergyList(profile, t), "");
-
-  if (audience === "doctor") {
-    lines.push(`## ${t.notes}`, "", list(profile.notes, t), "");
-  }
-
-  lines.push(`## ${t.current}`, "");
-  if (current.length === 0) {
-    lines.push(t.noCurrent);
-  } else if (audience === "family") {
-    lines.push(table(
-      [t.medicine, t.dose, t.whenToTake, t.food, t.until],
-      current.map((m) => [
+  const currentTable: ExportTable = doctor
+    ? {
+      heading: t.current,
+      columns: [t.medicine, t.dose, t.whenToTake, t.food, t.start, t.until, t.prescribedBy, t.reason],
+      rows: current.map((m) => [
+        m.name, m.dose, whenToTake(m, t, settings), t.withFood[m.with_food],
+        m.start_date, m.end_date ?? t.ongoing, orDash(m.prescribed_by), orDash(m.reason),
+      ]),
+      empty_text: t.noCurrent,
+    }
+    : {
+      heading: t.current,
+      columns: [t.medicine, t.dose, t.whenToTake, t.food, t.until],
+      rows: current.map((m) => [
         m.name, m.dose, whenToTake(m, t, settings), t.withFood[m.with_food], m.end_date ?? t.ongoing,
       ]),
-    ));
-  } else {
-    lines.push(table(
-      [t.medicine, t.dose, t.whenToTake, t.food, t.start, t.until, t.prescribedBy, t.reason],
-      current.map((m) => [
-        m.name, m.dose, whenToTake(m, t, settings), t.withFood[m.with_food],
-        m.start_date, m.end_date ?? t.ongoing, m.prescribed_by ?? null, m.reason,
-      ]),
-    ));
-  }
-  lines.push("");
+      empty_text: t.noCurrent,
+    };
 
-  if (audience === "doctor") {
-    lines.push(`## ${t.past}`, "");
-    if (past.length === 0) {
-      lines.push(t.noPast);
-    } else {
-      lines.push(table(
-        [t.medicine, t.dose, t.start, t.end, t.whyStopped, t.prescribedBy, t.reason],
-        past.map((m) => [
-          m.name, m.dose, m.start_date, endedOn(m),
-          m.stop_reason ?? t.courseCompleted, m.prescribed_by ?? null, m.reason,
+  const document: ExportDocument = {
+    audience,
+    language,
+    title: doctor ? t.titleDoctor : t.titleFamily,
+    name_label: t.name,
+    patient_name: profile.name ?? t.notRecorded,
+    generated_on_label: t.generatedOn,
+    generated_on: today,
+    allergies: { heading: t.allergies, items: allergyItems(profile, t) },
+    notes: doctor
+      ? { heading: t.notes, items: profile.notes.length ? profile.notes : [t.noneRecorded] }
+      : null,
+    current_medicines: currentTable,
+    past_medicines: doctor
+      ? {
+        heading: t.past,
+        columns: [t.medicine, t.dose, t.start, t.end, t.whyStopped, t.prescribedBy, t.reason],
+        rows: past.map((m) => [
+          m.name, m.dose, m.start_date, orDash(endedOn(m)),
+          m.stop_reason ?? t.courseCompleted, orDash(m.prescribed_by), orDash(m.reason),
         ]),
-      ));
-    }
-    lines.push("", "---", "", `*${t.disclaimer}*`);
-  }
-
-  // e.g. exports/doctor-en-2026-11-19.md (same day + same type = replaced)
-  const fileName = `${audience}-${language}-${today}.md`;
-  const file = join(getExportsDir(), fileName);
-  await mkdir(getExportsDir(), { recursive: true });
-  await writeFile(file, lines.join("\n") + "\n", "utf8");
+        empty_text: t.noPast,
+      }
+      : null,
+    closing_note: doctor ? t.disclaimer : null,
+  };
 
   // Things Claude should mention to me, so the export isn't silently incomplete.
   const warnings: string[] = [];
@@ -225,9 +228,77 @@ export async function exportHistory(audience: Audience, language: Language) {
       "save allergy_status \"none_known\" with update_profile.",
     );
   }
+  return { document, warnings };
+}
 
-  // "exports/doctor-en-2026-11-19.md" normally; the full path during tests.
+// ---------------------------------------------------------------------------
+// The Markdown version (the fallback)
+// ---------------------------------------------------------------------------
+
+// Text inside a Markdown table cell can't contain "|" or line breaks.
+const cell = (value: string) => value.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
+
+function markdownTable(table: ExportTable): string {
+  if (table.rows.length === 0) return table.empty_text;
+  return [
+    `| ${table.columns.join(" | ")} |`,
+    `| ${table.columns.map(() => "---").join(" | ")} |`,
+    ...table.rows.map((row) => `| ${row.map(cell).join(" | ")} |`),
+  ].join("\n");
+}
+
+function toMarkdown(doc: ExportDocument): string {
+  const lines: string[] = [];
+  lines.push(`# ${doc.title}`, "");
+  lines.push(`**${doc.name_label}:** ${doc.patient_name}  `);
+  lines.push(`**${doc.generated_on_label}:** ${doc.generated_on}`, "");
+  lines.push(`## ${doc.allergies.heading}`, "", ...doc.allergies.items.map((i) => `- ${i}`), "");
+  if (doc.notes) lines.push(`## ${doc.notes.heading}`, "", ...doc.notes.items.map((i) => `- ${i}`), "");
+  lines.push(`## ${doc.current_medicines.heading}`, "", markdownTable(doc.current_medicines), "");
+  if (doc.past_medicines) {
+    lines.push(`## ${doc.past_medicines.heading}`, "", markdownTable(doc.past_medicines), "");
+  }
+  if (doc.closing_note) lines.push("---", "", `*${doc.closing_note}*`);
+  return lines.join("\n") + "\n";
+}
+
+// ---------------------------------------------------------------------------
+// export_history: try the PDF, fall back to Markdown
+// ---------------------------------------------------------------------------
+
+// "exports/doctor-en-2026-11-19.pdf" normally; the full path during tests.
+function displayPath(file: string): string {
   const fromProject = relative(PROJECT_DIR, file);
-  const path = fromProject.startsWith("..") ? file : fromProject.replace(/\\/g, "/");
-  return { path, warnings };
+  return fromProject.startsWith("..") ? file : fromProject.replace(/\\/g, "/");
+}
+
+export async function exportHistory(audience: Audience, language: Language) {
+  const { document, warnings } = await buildDocument(audience, language);
+  // e.g. doctor-en-2026-11-19 (same day + same type = replaced)
+  const baseName = `${audience}-${language}-${document.generated_on}`;
+  await mkdir(getExportsDir(), { recursive: true });
+
+  const skillId = process.env.EXPORT_SKILL_ID;
+  if (skillId) {
+    try {
+      const file = join(getExportsDir(), `${baseName}.pdf`);
+      await makePdf(document, skillId, file);
+      return { path: displayPath(file), format: "pdf", warnings };
+    } catch (err) {
+      // Don't leave the user with nothing: write the Markdown version instead.
+      warnings.push(
+        `The PDF could not be made (${err instanceof Error ? err.message : String(err)}), ` +
+        "so a Markdown file was written instead. Tell the user.",
+      );
+    }
+  } else {
+    warnings.push(
+      "EXPORT_SKILL_ID is not set, so a Markdown file was written instead of a PDF " +
+      "(the user can run npm run upload-skill once to set up PDFs).",
+    );
+  }
+
+  const file = join(getExportsDir(), `${baseName}.md`);
+  await writeFile(file, toMarkdown(document), "utf8");
+  return { path: displayPath(file), format: "markdown", warnings };
 }

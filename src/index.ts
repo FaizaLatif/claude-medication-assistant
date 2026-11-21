@@ -9,8 +9,7 @@
 
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { SYSTEM_PROMPT, sendMessage, type Message, type ToolCall } from "./agent.js";
-import { tools } from "./tools.js";
+import { ALL_TOOLS, MODEL, SYSTEM_PROMPT, sendMessage, type Message, type ToolCall } from "./agent.js";
 
 // ONE conversation for the whole program, so Claude "remembers".
 const messages: Message[] = [];
@@ -23,7 +22,8 @@ function printToolCall(call: ToolCall): void {
 const rl = createInterface({ input: stdin, output: stdout });
 console.log('Medication assistant. Type "exit" to quit.');
 // If you don't see this line, you're running an old version: exit and npm start again.
-console.log(`System prompt: fixed (${SYSTEM_PROMPT.length} characters), ${tools.length} tools.\n`);
+console.log(`System prompt: fixed (${SYSTEM_PROMPT.length} characters), ${ALL_TOOLS.length} tools.`);
+console.log(`Model: ${MODEL}\n`);
 
 while (true) {
   let text: string;
@@ -37,6 +37,12 @@ while (true) {
 
   const result = await sendMessage(messages, text, { onToolCall: printToolCall });
   for (const reply of result.replies) console.log(`\nAssistant: ${reply}\n`);
+  // The web pages the answer cites (from the citations on its text).
+  if (result.sources.length > 0) {
+    console.log("Sources:");
+    for (const source of result.sources) console.log(`  - ${source.title}\n    ${source.url}`);
+    console.log();
+  }
   if (!result.ok) {
     console.log(`\n(${result.problem}. That message was not kept. Please try again.)\n`);
   } else if (result.problem) {

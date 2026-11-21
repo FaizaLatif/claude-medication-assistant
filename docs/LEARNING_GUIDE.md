@@ -152,6 +152,9 @@ npm start            # run the assistant (uses the API = costs a little). Type "
 npm test             # run the 20 test conversations (uses the API = costs a little)
 npm test -- --only export      # only the cases whose name contains "export"
 npm test -- --verbose          # also print every conversation
+npm run test:haiku   # the same tests with claude-haiku-5-5 (the default)
+npm run test:sonnet  # the same tests with claude-sonnet-5-5 (compare score, tokens, time)
+npm run upload-skill # upload skills/medication-export (first time: prints the id for .env; later: new version)
 npm run typecheck    # check my code for type errors (no API call, free)
 npm install          # re-install packages (e.g. after cloning on a new PC)
 
@@ -266,16 +269,51 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
   - Run it after every change from now on. (Claude's answers vary a bit, so one failure ≠ a bug: re-run that
     case with `--only` and `--verbose` and read the conversation.)
 
-- ⬜ **Step 8: Lesson "Choosing the right model"**
-  - Run the eval with `claude-haiku-5-5` vs `claude-sonnet-5-5`.
-  - Compare: score, speed, cost (from `usage`). Write the results in a table here.
+- 🟡 **Step 8: Lesson "Choosing the right model"** *(my chat "Step 9a")*
+  - ✅ The model comes from the `MODEL` environment variable (default `claude-haiku-5-5`);
+    `npm start` prints which one it uses.
+  - ✅ `npm run test:haiku` / `npm run test:sonnet` (`cross-env` sets `MODEL` on Windows too).
+  - ✅ The test run ends with: model, total input tokens, total output tokens, time in seconds.
+    Tokens are added up from `usage` on every reply (one message can be up to 5 requests).
+  - ⬜ Run both and fill in the table:
+
+    | Model | Passed | Guessed doses | Input tokens | Output tokens | Time |
+    |---|---|---|---|---|---|
+    | claude-haiku-5-5 | | | | | |
+    | claude-sonnet-5-5 | | | | | |
 
 - ⬜ **Step 9: Lesson "What is thinking?"**
   - Hard cases: "every 6 hours for 4 days", "max 3 a day", "only on Mondays".
   - Try different `output_config.effort` levels and see if the eval score changes.
 
-- ⬜ **Step 10: Exports and reminders**
-  - `export_history`: family summary (current meds) + doctor history (dates, reason stopped, allergies).
+- 🟡 **Step 10: Exports and reminders**
+  - ✅ `export_history`: family summary (current meds) + doctor history (dates, reason stopped, allergies).
+  - ✅ **PDF with Agent Skills** *(my chat "Step 9b")*:
+    - `skills/medication-export/SKILL.md` = the layout (my own skill), uploaded once with
+      `npm run upload-skill`; its id goes in `.env` as `EXPORT_SKILL_ID`.
+    - `src/export.ts` gathers the data locally into one ready-to-print document (all wording in en/pt).
+    - `src/pdf-export.ts` sends it as JSON in a **separate** API call with `container.skills` = my skill +
+      Anthropic's `pdf` skill, and the code execution tool. Claude writes Python in a sandbox to make the PDF;
+      the response has a `file_id`, which I download with the Files API into `exports/`.
+    - `pause_turn` = the code run took long; send the reply back in the **same container** to continue.
+    - No `EXPORT_SKILL_ID`, or the PDF fails → the Markdown file is written instead, with a warning.
+    - Note: Skills/code execution are not covered by zero data retention.
+    - Tests: the export cases require a real PDF and read its text (`tests/pdf-text.ts`).
+
+- 🟡 **Questions about a medicine, with web search** *(my chat "Step 10")*
+  - ✅ Anthropic's **web search** tool (`web_search_20250305`, max 3 searches, only `infarmed.pt` and
+    `ema.europa.eu`) is added next to my 8 tools in `src/agent.ts` (`ALL_TOOLS`).
+  - It's a **server tool**: it runs on Anthropic's side, inside the same response (blocks `server_tool_use` +
+    `web_search_tool_result`), so it has no `run()`. I record each search as a tool call so it's printed and tested.
+  - The answer's text blocks carry **citations** (`web_search_result_location`: title + URL); the chat prints
+    them as "Sources:" after the answer.
+  - `pause_turn`: a long server-side turn stops halfway; the Tool Runner sends it back by itself to continue
+    (counts towards the 5 requests). The answer can then arrive in pieces, so I join the text of the turn.
+  - System prompt: search only for questions about a medicine, answer only from the results with the link,
+    never dosing/stopping/combining advice ("Please ask your pharmacist or doctor."), every answer ends with
+    "Please confirm with your pharmacist or doctor.", never save what a website says.
+  - Web search must be enabled for my organisation in the Claude Console, and each search costs extra.
+  - ✅ 2 new test cases (22 in total). ⬜ Run them.
   - `create_reminders`: write an `.ics` file, one event per dose; import it on my phone.
   - Done when: user stories 4, 5 and 6 work.
 
