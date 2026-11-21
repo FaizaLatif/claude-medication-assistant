@@ -16,7 +16,7 @@ claude-medication-assistant/
 │   ├── export.ts         ← builds the Markdown history for family / a doctor
 │   └── storage.ts        ← reads/writes data/*.json (the tests point it at a temporary folder)
 ├── tests/
-│   ├── cases.ts          ← 20 fictional scripted conversations + what must happen
+│   ├── cases.ts          ← 22 fictional scripted conversations + what must happen
 │   └── run.ts            ← runs them (npm test) and prints PASS/FAIL + a score
 ├── data/                 ← my medication data (JSON) lives here (Git ignores the .json files)
 │   ├── .gitkeep          ← empty file so Git keeps the folder
@@ -140,6 +140,8 @@ Details worth remembering:
   Claude never touches my files directly. It *asks*, my code *does*.
 - **Agent loop**: send message → Claude asks for a tool → I run it → send result back → repeat until Claude answers normally.
 - **Strict tool**: `strict: true` guarantees Claude's tool input matches my JSON schema.
+- **Prompt caching**: the API remembers the start of my request (tools + system prompt) for 5 minutes,
+  so the next request with the same start pays ~10% for that part. Only works if that start never changes.
 
 ---
 
@@ -149,9 +151,9 @@ Details worth remembering:
 cd ~/Documents/Projects/claude-medication-assistant   # go to the project
 
 npm start            # run the assistant (uses the API = costs a little). Type "exit" to quit.
-npm test             # run the 20 test conversations (uses the API = costs a little)
+npm test             # run the 22 test conversations (uses the API = costs a little)
 npm test -- --only export      # only the cases whose name contains "export"
-npm test -- --verbose          # also print every conversation
+npm test -- --verbose          # also print every conversation (and the cache line of each response)
 npm run test:haiku   # the same tests with claude-haiku-5-5 (the default)
 npm run test:sonnet  # the same tests with claude-sonnet-5-5 (compare score, tokens, time)
 npm run upload-skill # upload skills/medication-export (first time: prints the id for .env; later: new version)
@@ -313,7 +315,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
     never dosing/stopping/combining advice ("Please ask your pharmacist or doctor."), every answer ends with
     "Please confirm with your pharmacist or doctor.", never save what a website says.
   - Web search must be enabled for my organisation in the Claude Console, and each search costs extra.
-  - ✅ 2 new test cases (22 in total). ⬜ Run them.
+  - ✅ 2 new test cases (22 in total). Both pass with Haiku.
   - `create_reminders`: write an `.ics` file, one event per dose; import it on my phone.
   - Done when: user stories 4, 5 and 6 work.
 
@@ -329,8 +331,27 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
 
 ### Phase 3: Scaling up
 
-- ⬜ **Step 14: Lesson "Context management"**: keep long chats small and cheap (caching, compaction).
-  - Already prepared: my system prompt is static (the time is in each user message), so it can be cached.
+- 🟡 **Step 14: Lesson "Context management"**: keep long chats small and cheap (caching, compaction).
+  - ✅ **Prompt caching** *(my chat "Step 12")*:
+    - The API reads a request in the order **tools → system → messages**. A `cache_control: { type: "ephemeral" }`
+      breakpoint on the system prompt (`SYSTEM` in `src/agent.ts`) caches **everything up to there**: the 9 tool
+      definitions + the system prompt. One breakpoint covers both.
+    - The next request that starts with **exactly** the same bytes reads them from the cache:
+      about 10% of the normal input price, and faster. Writing the cache costs 125% once. It lives 5 minutes,
+      renewed on every read, so in a normal chat (and between the requests of one tool loop) it stays warm.
+    - That's why my preparation paid off: the system prompt and tools never change (the time is in each user
+      message, and the guard checks it). One changed character = a cache miss, with no error, just a higher bill.
+    - Haiku 5.5 only caches a prefix of at least 512 tokens. Mine is about 3,000, so it qualifies.
+    - `usage` now splits the input in three, which add up to the whole prompt:
+      `input_tokens` (not cached), `cache_creation_input_tokens` (written), `cache_read_input_tokens` (read).
+      So "input tokens" in my test totals now means only the *uncached* part.
+    - The chat prints `[cache] written …, read …, not cached …` after **each** response (`onResponse` in
+      `sendMessage`); the tests print it with `--verbose`, and the totals at the end.
+    - First real run (22 cases): **500,832** tokens read from the cache, 14,757 written, 51,950 not cached.
+    - Not cached yet: the conversation itself (messages). It grows with every turn; caching it too
+      (a breakpoint on the last message, or automatic caching) would save more in long chats. A next step.
+    - Fix found on the way: the PDF skill (ReportLab) writes the page text as ASCII85 + zlib; `tests/pdf-text.ts`
+      now decodes ASCII85 too, so the export tests can read the real PDFs (all 22 cases pass).
 - ⬜ **Step 15: Lesson "Managed agents"**: weekly review agent that flags medicines ending soon.
 
 ### Phase 4: Ship it

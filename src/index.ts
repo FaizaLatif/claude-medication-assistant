@@ -9,7 +9,9 @@
 
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { ALL_TOOLS, MODEL, SYSTEM_PROMPT, sendMessage, type Message, type ToolCall } from "./agent.js";
+import {
+  ALL_TOOLS, MODEL, SYSTEM_PROMPT, describeCache, sendMessage, type Message, type ToolCall,
+} from "./agent.js";
 
 // ONE conversation for the whole program, so Claude "remembers".
 const messages: Message[] = [];
@@ -35,7 +37,10 @@ while (true) {
   if (text.toLowerCase() === "exit") break;
   if (text === "") continue;
 
-  const result = await sendMessage(messages, text, { onToolCall: printToolCall });
+  const result = await sendMessage(messages, text, {
+    onToolCall: printToolCall,
+    onResponse: (usage) => console.log(`  ${describeCache(usage)}`), // after each response
+  });
   for (const reply of result.replies) console.log(`\nAssistant: ${reply}\n`);
   // The web pages the answer cites (from the citations on its text).
   if (result.sources.length > 0) {

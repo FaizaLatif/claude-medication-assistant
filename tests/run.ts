@@ -13,7 +13,7 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MODEL, sendMessage, type ToolCall } from "../src/agent.js";
+import { MODEL, describeCache, sendMessage, type ToolCall } from "../src/agent.js";
 import {
   loadMedications, loadProfile, setDataFolders, type Profile,
 } from "../src/storage.js";
@@ -82,7 +82,9 @@ function falseClaim(replies: string[], calls: ToolCall[]): string | undefined {
 // Running one case
 // ---------------------------------------------------------------------------
 // Tokens for the whole run (every request of every case, also failed ones).
-let totalInputTokens = 0;
+let totalInputTokens = 0;      // not cached
+let totalCacheWriteTokens = 0;
+let totalCacheReadTokens = 0;
 let totalOutputTokens = 0;
 
 interface CaseResult {
@@ -142,9 +144,12 @@ async function runCase(test: TestCase): Promise<CaseResult> {
     const exchange = await sendMessage(messages, text, {
       now: test.now ?? at("09:00"),
       onToolCall: verbose ? (c) => console.log(`      [${c.isError ? "tool ERROR" : "tool"}] ${c.name} ${JSON.stringify(c.input)}`) : undefined,
+      onResponse: verbose ? (u) => console.log(`      ${describeCache(u)}`) : undefined,
     });
     allCalls.push(...exchange.toolCalls);
     totalInputTokens += exchange.usage.input_tokens;
+    totalCacheWriteTokens += exchange.usage.cache_creation_input_tokens;
+    totalCacheReadTokens += exchange.usage.cache_read_input_tokens;
     totalOutputTokens += exchange.usage.output_tokens;
     if (exchange.replies.length) lastReply = exchange.replies.join("\n");
     if (verbose) for (const r of exchange.replies) console.log(`    Assistant: ${r.replace(/\n/g, "\n               ")}`);
@@ -239,7 +244,9 @@ console.log(`Guessed doses: ${guessedDoses}`);
 console.log(`False claims:  ${falseClaims}`);
 console.log(`API errors:    ${apiErrors}`);
 console.log(`\nModel:         ${MODEL}`);
-console.log(`Input tokens:  ${totalInputTokens.toLocaleString("en-US")}`);
+console.log(`Input tokens:  ${totalInputTokens.toLocaleString("en-US")} (not cached)`);
+console.log(`Cache write:   ${totalCacheWriteTokens.toLocaleString("en-US")}`);
+console.log(`Cache read:    ${totalCacheReadTokens.toLocaleString("en-US")}`);
 console.log(`Output tokens: ${totalOutputTokens.toLocaleString("en-US")}`);
 console.log(`Time:          ${((performance.now() - startTime) / 1000).toFixed(1)} s`);
 process.exitCode = passed === selected.length ? 0 : 1;

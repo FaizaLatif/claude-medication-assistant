@@ -16,7 +16,11 @@ function streams(pdf: Buffer): string[] {
     const start = match.index + match[0].length;
     const end = raw.indexOf("endstream", start);
     if (end < 0) break;
-    const data = pdf.subarray(start, end);
+    let data = pdf.subarray(start, end);
+    // Some PDF libraries (e.g. ReportLab, which the PDF skill uses) also write
+    // the compressed bytes as ASCII85 text: /Filter [/ASCII85Decode /FlateDecode].
+    const dictionary = raw.slice(Math.max(0, match.index - 300), match.index);
+    if (/ASCII85Decode/.test(dictionary.slice(dictionary.lastIndexOf("<<")))) data = ascii85(data);
     try {
       out.push(inflateSync(data).toString("latin1"));
     } catch {
@@ -25,6 +29,28 @@ function streams(pdf: Buffer): string[] {
     re.lastIndex = end;
   }
   return out;
+}
+
+// ASCII85: every 5 characters (from "!" to "u") are 4 bytes; "z" is 4 zero
+// bytes; "~>" ends it; spaces and line breaks are ignored.
+function ascii85(data: Buffer): Buffer {
+  const text = data.toString("latin1").replace(/^<~/, "").split("~>")[0].replace(/\s/g, "");
+  const bytes: number[] = [];
+  let group: number[] = [];
+  const flush = (length: number) => {
+    while (group.length < 5) group.push(84); // pad with "u"
+    let value = 0;
+    for (const digit of group) value = value * 85 + digit;
+    for (let i = 0; i < length; i++) bytes.push((value >>> (24 - 8 * i)) & 0xff);
+    group = [];
+  };
+  for (const ch of text) {
+    if (ch === "z" && group.length === 0) { bytes.push(0, 0, 0, 0); continue; }
+    group.push(ch.charCodeAt(0) - 33);
+    if (group.length === 5) flush(4);
+  }
+  if (group.length > 0) flush(group.length - 1); // a short last group
+  return Buffer.from(bytes);
 }
 
 // Undo the escapes inside a PDF (string): \( \) \\ \n and octal like \343.

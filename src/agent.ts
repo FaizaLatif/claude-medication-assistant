@@ -88,13 +88,27 @@ Questions about a medicine (web search):
 - Never advise changing a dose, stopping, or combining medicines. For those, say: "Please ask your pharmacist or doctor."
 - End every answer about a medicine with: "Please confirm with your pharmacist or doctor."`;
 
+// Prompt caching. The API reads a request in this order: tools -> system ->
+// messages. A cache_control "breakpoint" on the system prompt tells it:
+// "remember everything up to here". That is the 9 tool definitions AND the
+// system prompt, which are the same in every request. The next request with
+// the exact same start reads them from the cache: cheaper (about 10% of the
+// normal input price) and faster. The first request pays a bit more (125%)
+// to write it. The cache lives 5 minutes, renewed on every read.
+// Anything that changes, even one character, means a cache miss: one more
+// reason the system prompt and tools must stay fixed.
+const SYSTEM: Anthropic.Beta.Messages.BetaTextBlockParam[] = [
+  { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
+];
+
 // Guard: the system prompt and tool definitions must be EXACTLY the same on
 // every request. A copy is taken once, here at startup, and checked before
 // each request. If anything ever changes them, we stop with a clear message
-// instead of getting the confusing "Invalid signature in thinking block" 400.
-const FIXED_PREFIX = JSON.stringify({ system: SYSTEM_PROMPT, tools: ALL_TOOLS });
+// instead of getting the confusing "Invalid signature in thinking block" 400
+// (and instead of silently losing the cache).
+const FIXED_PREFIX = JSON.stringify({ system: SYSTEM, tools: ALL_TOOLS });
 function checkPrefixUnchanged(): void {
-  if (JSON.stringify({ system: SYSTEM_PROMPT, tools: ALL_TOOLS }) !== FIXED_PREFIX) {
+  if (JSON.stringify({ system: SYSTEM, tools: ALL_TOOLS }) !== FIXED_PREFIX) {
     throw new Error("The system prompt or tools changed during the chat. They must stay fixed.");
   }
 }
@@ -108,12 +122,30 @@ export interface ExchangeResult {
   problem?: string;     // why it wasn't ok (or a note, e.g. hit MAX_TURNS)
   // Tokens used by ALL the requests for this message (up to MAX_TURNS),
   // including ones that failed halfway. This is what I pay for.
-  usage: { input_tokens: number; output_tokens: number };
+  usage: Usage;
+}
+
+// The input of one request is split in three (they add up to the whole prompt):
+//   input_tokens                  read normally (NOT from the cache)
+//   cache_creation_input_tokens   written to the cache (charged a bit more)
+//   cache_read_input_tokens       read from the cache (charged much less)
+export interface Usage {
+  input_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+  output_tokens: number;
+}
+
+// One short line, e.g. "[cache] written 0, read 3,012, not cached 85".
+export function describeCache(usage: Usage): string {
+  const n = (x: number) => x.toLocaleString("en-US");
+  return `[cache] written ${n(usage.cache_creation_input_tokens)}, read ${n(usage.cache_read_input_tokens)}, not cached ${n(usage.input_tokens)}`;
 }
 
 export interface SendOptions {
   now?: Date;                              // default: the real current time
   onToolCall?: (call: ToolCall) => void;   // e.g. print it as it happens
+  onResponse?: (usage: Usage) => void;     // after EACH response from Claude
 }
 
 export interface Source {
@@ -142,7 +174,8 @@ export async function sendMessage(
 ): Promise<ExchangeResult> {
   client ??= new Anthropic();
   const result: ExchangeResult = {
-    ok: true, replies: [], toolCalls: [], sources: [], usage: { input_tokens: 0, output_tokens: 0 },
+    ok: true, replies: [], toolCalls: [], sources: [],
+    usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
   };
 
   // Each tool's run() reports its call here (see defineTool in tools.ts).
@@ -156,7 +189,7 @@ export async function sendMessage(
     const runner = client.beta.messages.toolRunner({
       model: MODEL,
       max_tokens: 16000,
-      system: SYSTEM_PROMPT,
+      system: SYSTEM, // the system prompt, with the cache breakpoint (see above)
       tools: ALL_TOOLS,
       // A COPY: my own `messages` only changes once the exchange has worked.
       messages: [...messages, { role: "user", content: `${nowPrefix(options.now)}\n${text}` }],
@@ -183,8 +216,14 @@ export async function sendMessage(
     for await (const message of runner) {
       reply = message;
       // Every reply says how many tokens its request used.
-      result.usage.input_tokens += message.usage.input_tokens;
-      result.usage.output_tokens += message.usage.output_tokens;
+      const usage: Usage = {
+        input_tokens: message.usage.input_tokens,
+        cache_creation_input_tokens: message.usage.cache_creation_input_tokens ?? 0,
+        cache_read_input_tokens: message.usage.cache_read_input_tokens ?? 0,
+        output_tokens: message.usage.output_tokens,
+      };
+      for (const key of Object.keys(usage) as (keyof Usage)[]) result.usage[key] += usage[key];
+      options.onResponse?.(usage);
 
       for (const block of message.content) {
         if (block.type === "server_tool_use" && block.name === "web_search") {
