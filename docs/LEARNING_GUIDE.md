@@ -130,6 +130,63 @@ Details worth remembering:
 - **Older saved entries** don't have the new fields (`first_dose_time`, `stop_date`, `stop_reason`).
   That's why they're optional (`?`) in the `Medication` type in `storage.ts`.
 
+### Prompt caching *(my chat "Step 12")*
+
+**What it does:** caches the part of the request that is the same every time
+(tool definitions + system prompt), so later requests are cheaper and faster.
+It does NOT cache answers, and tools still run every time.
+
+**Request order:** tools → system → messages.
+`cache_control` means "cache everything up to here".
+
+```ts
+const response = await client.messages.create({
+  model: "claude-haiku-5-5",
+  max_tokens: 2048,
+  tools: [ /* add_medication, stop_medication, get_schedule, ... */ ],  // ① cached
+  system: [
+    {
+      type: "text",
+      text: "You are a medication assistant. Never guess a dose. ...",
+      cache_control: { type: "ephemeral" },  // caches ① tools + ② system
+    },
+  ],
+  messages: [
+    { role: "user", content: "[Now: 2026-11-21 13:35]\nWhat do I take tonight?" },  // ③ not cached
+  ],
+});
+```
+
+In my project the same thing is in `src/agent.ts`: `SYSTEM` (the system prompt with `cache_control`)
+is passed as `system` to the Tool Runner, with `tools: ALL_TOOLS` (my 8 tools + web search).
+
+**How to see it in `usage`:**
+- 1st request: `cache_creation_input_tokens` is high (cache written)
+- next requests: `cache_read_input_tokens` is high (cache reused)
+- `input_tokens` = only the part that was NOT cached (my messages).
+  The whole prompt = `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`.
+
+What the chat prints after each response (example):
+
+```
+You: What do I take tonight?
+  [cache] written 3,012, read 0, not cached 85        ← 1st request: cache written
+  [tool call] get_schedule {"date":"2026-11-21"}
+  [tool result] ...
+  [cache] written 0, read 3,012, not cached 240       ← next request: cache reused
+```
+
+My first full test run (22 cases): **500,832** tokens read from the cache, 14,757 written, 51,950 not cached.
+
+**Rules:**
+- If anything in the tools or system prompt changes (even one character),
+  the cache doesn't match and is written again. (No error: just a higher bill.)
+- Keep the system prompt static: put changing things (like the time)
+  in the user messages.
+- The cache expires after a few minutes without requests (5 minutes; each read renews it).
+- Below a minimum size (512 tokens for Haiku 5.5), nothing is cached.
+- Price: reading from the cache ≈ 10% of the normal input price; writing it ≈ 125%, once.
+
 ### Key vocabulary
 
 - **System prompt**: standing instructions for Claude ("you never give dosing advice").
@@ -332,7 +389,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
 ### Phase 3: Scaling up
 
 - 🟡 **Step 14: Lesson "Context management"**: keep long chats small and cheap (caching, compaction).
-  - ✅ **Prompt caching** *(my chat "Step 12")*:
+  - ✅ **Prompt caching** *(my chat "Step 12")*. The explanation with an example is in section 1,
+    "Prompt caching". Details of what I built:
     - The API reads a request in the order **tools → system → messages**. A `cache_control: { type: "ephemeral" }`
       breakpoint on the system prompt (`SYSTEM` in `src/agent.ts`) caches **everything up to there**: the 9 tool
       definitions + the system prompt. One breakpoint covers both.
