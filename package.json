@@ -9,6 +9,7 @@
     "test:sonnet": "cross-env MODEL=claude-sonnet-5-5 tsx --env-file=.env tests/run.ts",
     "server": "tsx watch --env-file=.env src/server.ts",
     "dev": "concurrently --names server,web --prefix-colors blue,green --kill-others-on-fail \"npm run server\" \"npm --prefix web run dev\"",
+    "icons": "tsx scripts/make-icons.ts",
     "upload-skill": "tsx --env-file=.env scripts/upload-skill.ts",
     "typecheck": "tsc && npm --prefix web run typecheck"
   },

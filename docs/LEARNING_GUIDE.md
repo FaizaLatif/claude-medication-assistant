@@ -266,7 +266,7 @@ browser (localhost:5173)                    Vite dev server              my back
 | Screen | Uses | What it shows |
 |---|---|---|
 | **Today** (default) | `GET /api/schedule/today` | "Next: Brufen 400 mg at 15:00" at the top; the day's doses in time order with Morning / Lunch / Evening / Bedtime or "Interval dose"; doses within an hour of now highlighted with **Now**, a "Now · 14:05" line between earlier and later doses; "If needed" separately; a note if a first dose time is missing |
-| **Chat** | `POST /api/chat`, `POST /api/chat/reset` | my messages and the answers as bubbles; under an answer, what it did ("checked your schedule") and the sources from web search; "New chat" button |
+| **Chat** | `POST /api/chat`, `POST /api/chat/reset` | my messages and the answers as bubbles; under an answer, what it did ("checked your schedule") and the sources from web search; "New chat" button; a mic button and "Read answers aloud" (see "Voice in the Chat screen" below) |
 | **Medicines** | `GET /api/medications`, `GET /api/backup` | Current / Stopped switch, a card per medicine, a "Download backup" button |
 
 The design rules I asked for, and how they're done (`styles.css`):
@@ -275,7 +275,8 @@ The design rules I asked for, and how they're done (`styles.css`):
 - **Big tap targets:** buttons at least 56px tall, the tab bar 76px.
 - **High contrast:** text at least 7:1 on its background, light and dark mode (follows the phone's setting).
   Earlier doses use a quieter colour but never transparency, so they stay readable.
-- **No clutter:** one thing per row, no icons except in the tab bar.
+- **No clutter:** one thing per row, no icons except in the tab bar and the chat's mic button (it has a
+  spoken label, "Speak your message", for screen readers).
 - **Phone details:** the tab bar stays above the iPhone home bar (`safe-area-inset-bottom`); the text box stays
   visible above the tab bar while the bubbles scroll.
 
@@ -291,8 +292,87 @@ Things worth knowing:
   A failed chat message is put back in the text box, because the server didn't keep it.
 - **The types in `web/src/api.ts`** copy the server's shapes (`Medication`, the schedule). The web app is a
   separate program, so it can't import them from `src/`. If I change a data shape, I change both.
-- **Only on this computer for now:** Vite and the server both listen on this machine only. Using it from my
-  phone needs a login and HTTPS first (next step).
+- **Reachable from my phone on home Wi-Fi** (see the next section). The backend itself still listens on this
+  computer only.
+
+### Using it from my phone *(my chats "Step 16" and "Step 17")*
+
+**On the same Wi-Fi.** `host: true` in `web/vite.config.ts` makes Vite listen on the network too, not only on
+this computer. When `npm run dev` starts it prints both addresses:
+
+```
+➜  Local:   http://localhost:5173/
+➜  Network: http://192.168.1.14:5173/      <- open this one on the phone
+```
+
+```
+phone (Wi-Fi)  ──>  Vite on my PC (port 5173, all networks)  ──proxy /api──>  server.ts (127.0.0.1:3001 only)
+```
+
+- The phone only talks to **Vite**. Vite runs on my PC, so it can reach the backend on `127.0.0.1`. The API key
+  still never leaves the server.
+- ⚠️ **Anyone on the same Wi-Fi can use it**: there's no login, so they could read my medicines and spend my
+  API credit. Only run `npm run dev` on a network I trust (home), never in a café or at work.
+- The IP (`192.168.1.14`) is given by the router and can change: always read the `Network:` line.
+- **If the phone can't open it**, it's the PC blocking the connection, not the code. On my PC the
+  **McAfee Firewall** is in charge (not Windows Firewall): allow Node.js there, for the home network only.
+  Windows also had my home Wi-Fi set to **Public**; it should be **Private** (Settings → Network → Wi-Fi).
+- The phone must be on the same Wi-Fi (not mobile data or a guest network), and the address must start with
+  `http://`.
+
+**Installable app (PWA = Progressive Web App).** A website can describe itself as an app, so the phone can
+put it on the home screen and open it full-screen, without the browser's address bar. No app store.
+
+| File | What it does |
+|---|---|
+| `web/public/manifest.webmanifest` | the app's ID card: name "My Medicines", short name "Medicines" (under the icon), icons, colours, `display: "standalone"` (no browser bar), `start_url: "/"` |
+| `web/index.html` | links the manifest and icons; iPhone tags (`apple-touch-icon`, `apple-mobile-web-app-capable`, title, status bar) |
+| `web/public/*.png` | the icon (a pill on my accent blue): 180px for iPhone, 192 + 512px for Android |
+| `scripts/make-icons.ts` | draws the icon pixel by pixel and saves the PNGs: `npm run icons` |
+
+- Files in `web/public/` are served as they are, from the site root (`/icon-192.png`).
+- **I didn't use `vite-plugin-pwa`.** Its main job is a *service worker* (offline caching), which isn't needed
+  to install, and caching could show an old schedule. A plain manifest = no extra package.
+- The 512px icon is also the **maskable** one: Android may crop icons to a circle, so the pill stays inside
+  the middle 80%. No transparency, because iPhone fills transparent parts with black.
+- The splash screen colour is always light (a manifest has one colour); after loading, the page follows the
+  phone's light/dark setting.
+- After changing the icon or the tags, delete the home-screen icon and add it again: the phone copies them
+  at the moment I add it.
+
+**Android needs HTTPS to install.** Chrome only installs a *secure* site (HTTPS, or `localhost`).
+`http://192.168.1.14` isn't one, so "Install app" doesn't appear. iPhone doesn't mind.
+For testing, on the phone in Chrome: `chrome://flags/#unsafely-treat-insecure-origin-as-secure` → **Enabled**
+→ add `http://192.168.1.14:5173` → Relaunch. Then menu ⋮ → **Install app**. (Update it if the IP changes.)
+The real fix is HTTPS (later). Not a tunnel like ngrok: that would put my medicines on the internet.
+
+### Voice in the Chat screen *(my chat "Voice conversation")*
+
+Everything uses what the **browser already has** (`web/src/speech.ts`). No package, and no server change.
+
+| | Browser feature | How it works in my app |
+|---|---|---|
+| **Speak** (speech to text) | `SpeechRecognition` (Chrome: `webkitSpeechRecognition`) | Big mic button next to the text box. Tap to start; tap again, or just pause, to stop. The words appear in the box while I speak (`interimResults`), then the message is **sent by itself** |
+| **Listen** (text to speech) | `speechSynthesis` | "Read answers aloud" checkbox. Each new answer is read in the chosen language |
+
+- **Language**: English (`en-GB`) or Português (`pt-PT`), for both. It picks a real pt-PT voice if the phone
+  has one, before a Brazilian one.
+- **Remembered** in `localStorage` (the language and the checkbox), unlike the bubbles (`sessionStorage`,
+  this tab only).
+- **What's read:** only the main answer. `textForSpeech()` drops a "Sources:" / "Fontes:" list, lines that
+  are only links, URLs and `**`. (The source links under a bubble are kept separately, so they're never read.)
+  It reads one sentence at a time, because Chrome can stop in the middle of a long text.
+- **Stop reading:** tap the mic (it then starts listening), tap the answer, untick the box, or "Stop reading".
+  Leaving the Chat tab stops both.
+- **No support?** If the browser has no speech recognition, the mic button is hidden and a tip says
+  "use the microphone on your keyboard". Errors are said in plain words ("The microphone isn't allowed…",
+  "I didn't hear anything…").
+- **TypeScript doesn't know `SpeechRecognition` yet**, so `speech.ts` describes the few parts I use in a
+  small `interface`.
+- ⚠️ **Privacy:** Chrome sends my voice to **Google** to turn it into text (Safari: to Apple), and it needs
+  internet. So what I say about my medicines goes to them. Reading aloud happens on the phone.
+- **On Android the mic also needs a secure site**: without HTTPS (or the Chrome flag above) Chrome says the
+  microphone isn't allowed.
 
 ### Key vocabulary
 
@@ -323,6 +403,8 @@ npm run test:sonnet  # the same tests with claude-sonnet-5-5 (compare score, tok
 npm run upload-skill # upload skills/medication-export (first time: prints the id for .env; later: new version)
 npm run server       # the backend API on http://localhost:3001 (restarts by itself when I edit code)
 npm run dev          # server + web app together; open http://localhost:5173 (Ctrl+C stops both)
+                     #   on the phone (same Wi-Fi): the "Network:" address it prints
+npm run icons        # re-draw the app icons in web/public/ (after changing scripts/make-icons.ts)
 npm install --prefix web       # install the web app's packages (once, or after cloning)
 npm --prefix web run build     # make the finished web app in web/dist/ (not needed for npm run dev)
 npm run typecheck    # check my code for type errors (no API call, free)
@@ -528,8 +610,12 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
 - 🟡 **Step 16: Lesson "Building with Claude Code"**: small web app, usable from the phone ("Add to home screen").
   - ✅ Backend API: `src/server.ts` (Express), `npm run server`. See "The backend API" in section 1.
   - ✅ The web app *(my chat "Step 15")*: `web/` (React + Vite), Today / Chat / Medicines, `npm run dev`.
-    See "The web app" in section 1. ⬜ Try it on a phone-sized window and adjust.
-  - ⬜ Login + HTTPS before it's reachable from the phone.
+    See "The web app" in section 1.
+  - ✅ Open it from my phone on home Wi-Fi *(my chat "Step 16")*: `host: true` in Vite. See "Using it from my phone".
+  - ✅ Installable (PWA) *(my chat "Step 17")*: manifest, icons, iPhone tags. Android needs HTTPS (Chrome flag for now).
+  - ✅ Voice in the Chat screen: speak instead of typing, answers read aloud (English / Português).
+    See "Voice in the Chat screen". ⬜ Try it on the phone.
+  - ⬜ Login + HTTPS (real certificate), so it's safe to use beyond my home Wi-Fi and installs on Android.
 - ⬜ **Step 17: Beyond the course**: add a medicine from a photo/PDF of a prescription, always with a confirmation step.
 - ⬜ **Step 18: Showcase**
   - Replace the API key before publishing.
@@ -569,6 +655,11 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
 - **A tool error isn't a crash.** `is_error: true` lets Claude read the problem and try again.
 - **Changing the data model later is normal.** New fields are optional so old saved entries still work.
 - **Git works in Git Bash**, not in PowerShell (it isn't on the PowerShell PATH).
+- **"It doesn't open on my phone" was the firewall, not my code.** The PC answered fine on its own address;
+  McAfee was blocking other devices. Test from the PC first, then look at the network.
+- **Many browser features need a secure site (HTTPS):** installing a PWA on Android, the microphone.
+  `localhost` counts as secure, a Wi-Fi address like `192.168.1.14` doesn't.
+- **"Free" browser features aren't always private.** Speech recognition in Chrome sends the audio to Google.
 
 ### Chat tests for Steps 4 and 5 (run with `npm start`)
 
