@@ -9,3 +9,6 @@ data/*.json
 
 # Exported histories contain the same personal data
 exports/
+
+# Built web app (re-created with npm --prefix web run build)
+dist/

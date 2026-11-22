@@ -157,7 +157,7 @@ async function addMedication(input: z.infer<typeof CheckedMedicationFields>): Pr
   return medication;
 }
 
-async function listMedications({ status = "current" }: z.infer<typeof ListInput>): Promise<Medication[]> {
+export async function listMedications({ status = "current" }: z.infer<typeof ListInput>): Promise<Medication[]> {
   const all = await loadMedications();
   return status === "all" ? all : all.filter((m) => m.status === status);
 }
@@ -233,7 +233,7 @@ function intervalDoseTimes(m: Medication, date: string): string[] {
   return times;
 }
 
-async function getSchedule({ date }: z.infer<typeof ScheduleInput>) {
+export async function getSchedule({ date }: z.infer<typeof ScheduleInput>) {
   const settings = await loadSettings();
 
   // Only current medicines that are active on this day.

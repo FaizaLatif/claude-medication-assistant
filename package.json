@@ -7,8 +7,10 @@
     "test": "tsx --env-file=.env tests/run.ts",
     "test:haiku": "cross-env MODEL=claude-haiku-5-5 tsx --env-file=.env tests/run.ts",
     "test:sonnet": "cross-env MODEL=claude-sonnet-5-5 tsx --env-file=.env tests/run.ts",
+    "server": "tsx watch --env-file=.env src/server.ts",
+    "dev": "concurrently --names server,web --prefix-colors blue,green --kill-others-on-fail \"npm run server\" \"npm --prefix web run dev\"",
     "upload-skill": "tsx --env-file=.env scripts/upload-skill.ts",
-    "typecheck": "tsc"
+    "typecheck": "tsc && npm --prefix web run typecheck"
   },
   "repository": {
     "type": "git",
@@ -24,10 +26,13 @@
   "homepage": "https://github.com/FaizaLatif/claude-medication-assistant#readme",
   "dependencies": {
     "@anthropic-ai/sdk": "^1.8.0",
+    "express": "^5.3.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
+    "concurrently": "^10.0.7",
     "cross-env": "^7.0.3",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"

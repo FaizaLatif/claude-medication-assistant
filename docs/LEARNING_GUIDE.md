@@ -11,7 +11,8 @@ Each step follows one Claude Platform 101 lesson. Tick the boxes as I go.
 claude-medication-assistant/
 ├── src/                  ← my code (TypeScript)
 │   ├── index.ts          ← the terminal chat (the outer loop): read what I type, print the answer
-│   ├── agent.ts          ← system prompt + my hand-written agent loop (sendMessage), shared with the tests
+│   ├── server.ts         ← the backend API (Express, port 3001): the same agent, over HTTP
+│   ├── agent.ts          ← system prompt + the agent loop (sendMessage, Tool Runner), shared by chat, server, tests
 │   ├── tools.ts          ← the 8 tool definitions + the code that runs them
 │   ├── export.ts         ← builds the Markdown history for family / a doctor
 │   └── storage.ts        ← reads/writes data/*.json (the tests point it at a temporary folder)
@@ -22,6 +23,16 @@ claude-medication-assistant/
 │   ├── .gitkeep          ← empty file so Git keeps the folder
 │   ├── medications.json  ← my medicines, created on the first run
 │   └── settings.json     ← my usual times (morning 08:00, ...), created on the first run
+├── web/                  ← the web app (React + TypeScript + Vite), a separate package with its own node_modules
+│   ├── vite.config.ts    ← dev server on port 5173; proxies /api to the backend on 3001
+│   ├── index.html        ← the one HTML page
+│   └── src/
+│       ├── App.tsx       ← the frame: current screen + bottom tab bar
+│       ├── TodayScreen.tsx      ← screen 1: today's doses, "Now", "Next: ..."
+│       ├── ChatScreen.tsx       ← screen 2: chat bubbles + text box
+│       ├── MedicinesScreen.tsx  ← screen 3: current / stopped list + backup download
+│       ├── api.ts        ← fetch() calls to /api and the types of what comes back
+│       └── styles.css    ← the look: large text, big buttons, light + dark mode
 ├── docs/
 │   └── LEARNING_GUIDE.md ← this file
 ├── node_modules/         ← installed packages (never edit, never commit)
@@ -187,6 +198,102 @@ My first full test run (22 cases): **500,832** tokens read from the cache, 14,75
 - Below a minimum size (512 tokens for Haiku 5.5), nothing is cached.
 - Price: reading from the cache ≈ 10% of the normal input price; writing it ≈ 125%, once.
 
+### The backend API (`src/server.ts`) *(my chat "backend API")*
+
+**What it is:** the same agent, but reached over HTTP instead of the keyboard. It's the first part of the web
+app (Step 16): a page on my phone will call these URLs. Only the *outer loop* is new. The agent, tools and
+storage are imported, not copied.
+
+```
+terminal:  keyboard ─┐
+                      ├─> sendMessage() (agent.ts) ─> Tool Runner ─> tools.ts ─> storage.ts ─> data/*.json
+server:    HTTP POST ─┘
+```
+
+| Request | What it does | Calls Claude? |
+|---|---|---|
+| `POST /api/chat` `{ "message": "..." }` | → `{ reply, toolCalls, sources }` | yes |
+| `POST /api/chat/reset` | forgets the conversation, starts a new one | no |
+| `GET /api/schedule/today` | today's schedule: the same `getSchedule()` the tool uses | no |
+| `GET /api/medications?status=current\|stopped\|all` | the list: the same `listMedications()` | no |
+| `GET /api/exports/:filename` | downloads a file from `exports/` | no |
+| `GET /api/backup` | downloads medications + profile + settings as one JSON file | no |
+
+Try it in Git Bash while `npm run server` runs (in a second terminal):
+
+```bash
+curl http://localhost:3001/api/schedule/today
+curl "http://localhost:3001/api/medications?status=all"
+curl -X POST http://localhost:3001/api/chat -H "Content-Type: application/json" \
+     -d '{"message":"What do I take tonight?"}'
+curl -O -J http://localhost:3001/api/backup        # -O -J = save it with the server's file name
+```
+
+Things worth knowing:
+
+- **One conversation in memory** (it's just me). It's gone when the server restarts, and `tsx watch` restarts
+  it every time I save a code file. The `[Now: ...]` prefix and the Tool Runner are the same as in the terminal,
+  because both call `sendMessage()`.
+- **One chat at a time:** two requests at once (two tabs) would add to the same conversation at the same time,
+  so they wait in a queue. `reset` waits for a chat that's still running.
+- **Only my computer can reach it** (`127.0.0.1`): there's no login yet, and it serves medical data.
+  Before using it from the phone it needs a login and HTTPS.
+- **Exports are safe to download:** only a plain file name is accepted, and Express only serves files inside
+  `exports/`, so `/api/exports/..%2F.env` is refused.
+- **Errors come back as JSON** `{ "error": "..." }`: 400 = my request was wrong (empty message, bad `status`),
+  404 = not found, 502 = the Claude call failed (the message was not kept), 500 = a bug or a broken data file.
+- **Backup:** keep a copy of `/api/backup` somewhere safe. It's the easiest way to restore my data later.
+- Small change to existing code: `getSchedule`, `listMedications` (`tools.ts`) and `localToday` (`export.ts`)
+  are now `export`ed so the server can use them.
+
+### The web app (`web/`) *(my chat "Step 15")*
+
+**What it is:** a mobile-first page that talks to the backend API. Run `npm run dev` and open
+http://localhost:5173. It's a **separate program** that runs in the browser: it has its own `package.json`
+and only knows the API URLs, not my agent code or my API key.
+
+```
+browser (localhost:5173)                    Vite dev server              my backend (127.0.0.1:3001)
+  fetch("/api/schedule/today")  ──────────>  proxy: /api/* ──────────>  server.ts ─> agent / tools / storage
+                                <──────────  (same website to the browser)  (has the API key in .env)
+```
+
+- **The Vite proxy**: the page asks its own address for `/api/...`, and Vite passes it on to port 3001. So the
+  browser sees one website (no CORS setup needed) and the key never leaves the server.
+- **`npm run dev`** uses `concurrently` to start `npm run server` and the Vite dev server together, with their
+  output labelled `[server]` and `[web]`. Both reload by themselves when I save a file.
+
+| Screen | Uses | What it shows |
+|---|---|---|
+| **Today** (default) | `GET /api/schedule/today` | "Next: Brufen 400 mg at 15:00" at the top; the day's doses in time order with Morning / Lunch / Evening / Bedtime or "Interval dose"; doses within an hour of now highlighted with **Now**, a "Now · 14:05" line between earlier and later doses; "If needed" separately; a note if a first dose time is missing |
+| **Chat** | `POST /api/chat`, `POST /api/chat/reset` | my messages and the answers as bubbles; under an answer, what it did ("checked your schedule") and the sources from web search; "New chat" button |
+| **Medicines** | `GET /api/medications`, `GET /api/backup` | Current / Stopped switch, a card per medicine, a "Download backup" button |
+
+The design rules I asked for, and how they're done (`styles.css`):
+
+- **Large text:** 20px body text, nothing smaller than 18px.
+- **Big tap targets:** buttons at least 56px tall, the tab bar 76px.
+- **High contrast:** text at least 7:1 on its background, light and dark mode (follows the phone's setting).
+  Earlier doses use a quieter colour but never transparency, so they stay readable.
+- **No clutter:** one thing per row, no icons except in the tab bar.
+- **Phone details:** the tab bar stays above the iPhone home bar (`safe-area-inset-bottom`); the text box stays
+  visible above the tab bar while the bubbles scroll.
+
+Things worth knowing:
+
+- **No Claude call for Today and Medicines**: they're instant and free. Only Chat costs tokens.
+- **"Now"** follows the computer's clock (updated every 30 seconds), and the schedule reloads after midnight.
+  The window is "within an hour", the same as the assistant uses for "what do I take now?".
+- **The chat bubbles** are kept in the browser tab (`sessionStorage`), so a reload doesn't empty the screen.
+  The *conversation Claude remembers* is on the server: after `New chat` both are cleared. After a server
+  restart the server has forgotten, even though the old bubbles are still shown. Press `New chat` then.
+- **If the server isn't running**, the screens say "Can't reach the assistant. Is it running? (npm run dev)".
+  A failed chat message is put back in the text box, because the server didn't keep it.
+- **The types in `web/src/api.ts`** copy the server's shapes (`Medication`, the schedule). The web app is a
+  separate program, so it can't import them from `src/`. If I change a data shape, I change both.
+- **Only on this computer for now:** Vite and the server both listen on this machine only. Using it from my
+  phone needs a login and HTTPS first (next step).
+
 ### Key vocabulary
 
 - **System prompt**: standing instructions for Claude ("you never give dosing advice").
@@ -214,6 +321,10 @@ npm test -- --verbose          # also print every conversation (and the cache li
 npm run test:haiku   # the same tests with claude-haiku-5-5 (the default)
 npm run test:sonnet  # the same tests with claude-sonnet-5-5 (compare score, tokens, time)
 npm run upload-skill # upload skills/medication-export (first time: prints the id for .env; later: new version)
+npm run server       # the backend API on http://localhost:3001 (restarts by itself when I edit code)
+npm run dev          # server + web app together; open http://localhost:5173 (Ctrl+C stops both)
+npm install --prefix web       # install the web app's packages (once, or after cloning)
+npm --prefix web run build     # make the finished web app in web/dist/ (not needed for npm run dev)
 npm run typecheck    # check my code for type errors (no API call, free)
 npm install          # re-install packages (e.g. after cloning on a new PC)
 
@@ -414,7 +525,11 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
 
 ### Phase 4: Ship it
 
-- ⬜ **Step 16: Lesson "Building with Claude Code"**: small web app, usable from the phone ("Add to home screen").
+- 🟡 **Step 16: Lesson "Building with Claude Code"**: small web app, usable from the phone ("Add to home screen").
+  - ✅ Backend API: `src/server.ts` (Express), `npm run server`. See "The backend API" in section 1.
+  - ✅ The web app *(my chat "Step 15")*: `web/` (React + Vite), Today / Chat / Medicines, `npm run dev`.
+    See "The web app" in section 1. ⬜ Try it on a phone-sized window and adjust.
+  - ⬜ Login + HTTPS before it's reachable from the phone.
 - ⬜ **Step 17: Beyond the course**: add a medicine from a photo/PDF of a prescription, always with a confirmation step.
 - ⬜ **Step 18: Showcase**
   - Replace the API key before publishing.
