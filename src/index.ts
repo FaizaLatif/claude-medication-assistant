@@ -12,6 +12,7 @@ import { stdin, stdout } from "node:process";
 import {
   ALL_TOOLS, MODEL, SYSTEM_PROMPT, describeCache, sendMessage, type Message, type ToolCall,
 } from "./agent.js";
+import { closeStorage, initStorage } from "./storage.js";
 
 // ONE conversation for the whole program, so Claude "remembers".
 const messages: Message[] = [];
@@ -25,7 +26,8 @@ const rl = createInterface({ input: stdin, output: stdout });
 console.log('Medication assistant. Type "exit" to quit.');
 // If you don't see this line, you're running an old version: exit and npm start again.
 console.log(`System prompt: fixed (${SYSTEM_PROMPT.length} characters), ${ALL_TOOLS.length} tools.`);
-console.log(`Model: ${MODEL}\n`);
+console.log(`Model: ${MODEL}`);
+console.log(`Data: ${await initStorage()}\n`);
 
 while (true) {
   let text: string;
@@ -56,4 +58,5 @@ while (true) {
 }
 
 rl.close();
+await closeStorage(); // close the database connections (if any), so the program ends straight away
 console.log("Bye!");

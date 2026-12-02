@@ -1,8 +1,38 @@
 // Screen 3: my medicines (current or stopped), and a backup download.
 // Uses GET /api/medications: no Claude call.
 import { useEffect, useState } from "react";
-import { ApiError, FOOD_LABEL, SLOT_LABEL, getMedications, type Medication } from "./api";
+import { ApiError, FOOD_LABEL, SLOT_LABEL, getMedications, type Audience, type ExportLanguage, type Medication } from "./api";
+import { ShareExport } from "./ShareExport";
 import { MIC_LANGS, canListen, loadMicLang, micLangLabel, saveMicLang, type MicLang } from "./speech";
+
+// Share my history: choose who it's for and the language, then make an
+// up-to-date PDF and share it. (Made on demand: old files aren't kept online.)
+function Exports() {
+  const [audience, setAudience] = useState<Audience>("family");
+  const [language, setLanguage] = useState<ExportLanguage>(() => (loadMicLang() === "pt-PT" ? "pt" : "en"));
+  return (
+    <section className="exports">
+      <h2>Share my history</h2>
+      <p className="muted">An up-to-date PDF of my medicines, to send by WhatsApp or email.</p>
+      <div className="segmented" role="group" aria-label="Who it's for">
+        {(["family", "doctor"] as const).map((a) => (
+          <button key={a} aria-pressed={audience === a} onClick={() => setAudience(a)}>
+            {a === "family" ? "For family" : "For the doctor"}
+          </button>
+        ))}
+      </div>
+      <div className="segmented" role="group" aria-label="Language">
+        {(["en", "pt"] as const).map((l) => (
+          <button key={l} aria-pressed={language === l} onClick={() => setLanguage(l)}>
+            {l === "en" ? "English" : "Português"}
+          </button>
+        ))}
+      </div>
+      {/* key: a different choice starts again at "Make PDF" */}
+      <ShareExport key={`${audience}-${language}`} kind={{ audience, language }} showLabel={false} />
+    </section>
+  );
+}
 
 // The language the Chat microphone listens for, remembered on this device.
 // Folded away (<details>): it starts as the phone's language, so most of the
@@ -103,6 +133,8 @@ export function MedicinesScreen({ onLogOut }: { onLogOut: () => void }) {
           </li>
         ))}
       </ul>
+
+      <Exports />
 
       <section className="backup">
         <h2>Backup</h2>

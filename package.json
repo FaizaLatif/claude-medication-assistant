@@ -11,7 +11,11 @@
     "server": "tsx watch --env-file=.env src/server.ts",
     "dev": "concurrently --names server,web --prefix-colors blue,green --kill-others-on-fail \"npm run server\" \"npm --prefix web run dev\"",
     "icons": "tsx scripts/make-icons.ts",
+    "import-json": "tsx --env-file=.env scripts/import-json.ts",
     "upload-skill": "tsx --env-file=.env scripts/upload-skill.ts",
+    "build": "npm --prefix web run build && npm run build:server",
+    "build:server": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "start:prod": "cross-env NODE_ENV=production node --env-file=.env dist/server.js",
     "typecheck": "tsc && npm --prefix web run typecheck"
   },
   "repository": {
@@ -29,11 +33,13 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.8.0",
     "express": "^5.3.0",
+    "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
     "concurrently": "^10.0.7",
     "cross-env": "^7.0.3",
     "tsx": "^4.23.15",

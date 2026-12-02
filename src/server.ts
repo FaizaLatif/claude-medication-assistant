@@ -12,21 +12,26 @@
 //   POST /api/chat/reset                 -> starts a new conversation
 //   GET  /api/schedule/today             -> today's schedule (no Claude call)
 //   GET  /api/medications?status=current|stopped|all  (no Claude call)
-//   GET  /api/exports/:filename          -> downloads a file from exports/
+//   GET  /api/exports/:audience/:language -> an up-to-date export (made now if needed)
 //   GET  /api/backup                     -> all my data as one JSON file
 //
-// Listens only on THIS computer (127.0.0.1). During `npm run dev`, the Vite
+// Production (npm run build, then npm run start:prod): this server also serves
+// the built web app, on ONE port (PORT), to the whole network.
+//
+// Development: listens only on THIS computer (127.0.0.1). During `npm run dev`, the Vite
 // dev server shares the app on my Wi-Fi and forwards /api here, so devices on
 // the same network reach it through Vite (see web/vite.config.ts). That's why
 // everything except login needs the access code (APP_ACCESS_CODE in .env).
 
 import express, { type ErrorRequestHandler } from "express";
-import { pathToFileURL } from "node:url";
+import { existsSync } from "node:fs";
+import { basename, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { MODEL, sendMessage, type Message } from "./agent.js";
 import { accessCodeProblem, login, logout, requireLogin } from "./auth.js";
-import { localToday } from "./export.js";
-import { getExportsDir, loadMedications, loadProfile, loadSettings } from "./storage.js";
+import { freshExport, localToday } from "./export.js";
+import { initStorage, loadMedications, loadProfile, loadSettings } from "./storage.js";
 import { getSchedule, listMedications } from "./tools.js";
 
 // ONE conversation, kept in memory (it's just me for now). Like in the
@@ -105,23 +110,20 @@ app.get("/api/medications", async (req, res) => {
   res.json(await listMedications(query.data));
 });
 
-app.get("/api/exports/:filename", (req, res, next) => {
-  const { filename } = req.params;
-  // Only a plain file name, e.g. "doctor-en-2026-11-21.pdf". No "/" or "..",
-  // so nobody can ask for ../data/medications.json or ../.env.
-  if (!/^[\w-]+(\.[\w-]+)*$/.test(filename)) {
-    res.status(400).json({ error: "Invalid file name" });
+// An export, made on demand: e.g. /api/exports/doctor/pt -> doctor-pt-2026-12-02.pdf.
+// Online, the disk is wiped on every restart, so old files can't be relied on:
+// freshExport() sends one made after my data last changed, or makes a new one
+// (a PDF can take up to a minute, and calls Claude).
+const ExportParams = z.object({ audience: z.enum(["family", "doctor"]), language: z.enum(["en", "pt"]) });
+
+app.get("/api/exports/:audience/:language", async (req, res) => {
+  const params = ExportParams.safeParse(req.params);
+  if (!params.success) {
+    res.status(400).json({ error: "Use /api/exports/family|doctor/en|pt" });
     return;
   }
-  // root: Express only serves files inside exports/ (a second safety net).
-  res.download(filename, filename, { root: getExportsDir(), dotfiles: "deny" }, (err) => {
-    if (!err) return;
-    if ((err as NodeJS.ErrnoException).code === "ENOENT" || (err as { status?: number }).status === 404) {
-      if (!res.headersSent) res.status(404).json({ error: "No such export" });
-    } else {
-      next(err);
-    }
-  });
+  const file = await freshExport(params.data.audience, params.data.language);
+  res.download(file, basename(file), { headers: { "Cache-Control": "no-store" } });
 });
 
 app.get("/api/backup", async (_req, res) => {
@@ -140,6 +142,31 @@ app.get("/api/backup", async (_req, res) => {
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
+
+// --- Production: also serve the built web app (one port for everything) ---------
+// In development, Vite serves the page (port 5173) and forwards /api here.
+// In production (NODE_ENV=production, after `npm run build`), this server
+// serves web/dist/ too: the page, the manifest, the icons.
+const PRODUCTION = process.env.NODE_ENV === "production";
+const WEB_DIST = fileURLToPath(new URL("../web/dist/", import.meta.url)); // same from src/ and dist/
+
+if (PRODUCTION) {
+  app.use(
+    express.static(WEB_DIST, {
+      index: false, // "/" is answered below, with the same rules as other pages
+      setHeaders(res, path) {
+        // Files in assets/ have a hash in their name (index-3fa9c1.js): a new
+        // build = a new name, so the phone can keep them for a year. Everything
+        // else (manifest, icons) is checked again each time.
+        res.set("Cache-Control", /[\\/]assets[\\/]/.test(path) ? "public, max-age=31536000, immutable" : "no-cache");
+      },
+    }),
+  );
+  // Any other page address (not /api) gets the app itself: index.html.
+  app.get(/^(?!\/api(\/|$)).*/, (_req, res) => {
+    res.sendFile("index.html", { root: WEB_DIST, headers: { "Cache-Control": "no-cache" } });
+  });
+}
 
 // Anything that throws (e.g. a broken data/*.json) ends up here: answer with
 // JSON, and print the details only in MY terminal.
@@ -164,8 +191,32 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     process.exit(1);
   }
   if (problem) console.warn(`Warning: ${problem.message}`);
+  if (PRODUCTION && !existsSync(join(WEB_DIST, "index.html"))) {
+    console.error("The web app isn't built yet (web/dist/ is missing). Run: npm run build");
+    process.exit(1);
+  }
+
+  // Connect to the data now (Postgres: also creates the tables), so a wrong
+  // DATABASE_URL shows up here, not at the first request.
+  let storage: string;
+  try {
+    storage = await initStorage();
+  } catch (err) {
+    console.error(`Can't open the database (DATABASE_URL): ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
+
   const port = Number(process.env.PORT) || 3001;
-  app.listen(port, "127.0.0.1", () => {
-    console.log(`Medication assistant API on http://localhost:${port} (model: ${MODEL})`);
+  // Development: only this computer (the phone goes through Vite).
+  // Production: the whole network, so the phone reaches this one port directly.
+  const host = process.env.HOST ?? (PRODUCTION ? "0.0.0.0" : "127.0.0.1");
+  app.listen(port, host, () => {
+    if (PRODUCTION) {
+      console.log(`Medication assistant (production) on http://localhost:${port} (model: ${MODEL})`);
+      if (host === "0.0.0.0") console.log(`On the phone: http://<this computer's IP>:${port} (same Wi-Fi)`);
+    } else {
+      console.log(`Medication assistant API on http://localhost:${port} (model: ${MODEL})`);
+    }
+    console.log(`Data: ${storage}`);
   });
 }

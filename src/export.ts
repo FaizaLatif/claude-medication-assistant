@@ -5,11 +5,11 @@
 //   2. Turn it into a PDF with my medication-export skill (pdf-export.ts),
 //      or, if that isn't set up or fails, into a Markdown file.
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  getExportsDir, loadMedications, loadProfile, loadSettings,
+  getExportsDir, getLastChange, loadMedications, loadProfile, loadSettings,
   type Medication, type Profile, type Settings,
 } from "./storage.js";
 import { makePdf } from "./pdf-export.js";
@@ -272,7 +272,37 @@ function displayPath(file: string): string {
   return fromProject.startsWith("..") ? file : fromProject.replace(/\\/g, "/");
 }
 
+// The export_history tool: what Claude gets back (a short path, not my full folder).
 export async function exportHistory(audience: Audience, language: Language) {
+  const { file, format, warnings } = await writeExport(audience, language);
+  return { path: displayPath(file), format, warnings };
+}
+
+// For the web app's Share / Save file buttons (GET /api/exports/:audience/:language):
+// the full path of an UP-TO-DATE export file, made now if needed.
+// Old files can't be trusted online (the disk is wiped on a restart), and my
+// data may have changed since. But an export made AFTER the last change (e.g.
+// a moment ago in the chat) is still right: send that one, don't pay for a new PDF.
+const inProgress = new Map<string, Promise<string>>(); // two taps at once = one PDF
+export async function freshExport(audience: Audience, language: Language): Promise<string> {
+  const baseName = `${audience}-${language}-${localToday()}`;
+  // With the PDF skill set up, only a PDF counts (a .md would be from a failed attempt).
+  for (const ext of process.env.EXPORT_SKILL_ID ? ["pdf"] : ["pdf", "md"]) {
+    const file = join(getExportsDir(), `${baseName}.${ext}`);
+    const info = await stat(file).catch(() => undefined);
+    if (info && info.mtimeMs > getLastChange()) return file;
+  }
+  let job = inProgress.get(baseName);
+  if (!job) {
+    job = writeExport(audience, language)
+      .then((made) => made.file)
+      .finally(() => inProgress.delete(baseName));
+    inProgress.set(baseName, job);
+  }
+  return job;
+}
+
+async function writeExport(audience: Audience, language: Language) {
   const { document, warnings } = await buildDocument(audience, language);
   // e.g. doctor-en-2026-11-19 (same day + same type = replaced)
   const baseName = `${audience}-${language}-${document.generated_on}`;
@@ -283,7 +313,7 @@ export async function exportHistory(audience: Audience, language: Language) {
     try {
       const file = join(getExportsDir(), `${baseName}.pdf`);
       await makePdf(document, skillId, file);
-      return { path: displayPath(file), format: "pdf", warnings };
+      return { file, format: "pdf", warnings };
     } catch (err) {
       // Don't leave the user with nothing: write the Markdown version instead.
       warnings.push(
@@ -300,5 +330,5 @@ export async function exportHistory(audience: Audience, language: Language) {
 
   const file = join(getExportsDir(), `${baseName}.md`);
   await writeFile(file, toMarkdown(document), "utf8");
-  return { path: displayPath(file), format: "markdown", warnings };
+  return { file, format: "markdown", warnings };
 }

@@ -3,7 +3,8 @@
 // Voice (speech.ts): a mic button to speak instead of typing, and an option
 // to read the answers aloud. Both use the browser, not the server.
 import { Fragment, useEffect, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent, type SetStateAction } from "react";
-import { ApiError, resetChat, sendChat, type ChatAnswer } from "./api";
+import { ApiError, exportKindOf, resetChat, sendChat, type ChatAnswer, type ExportKind } from "./api";
+import { ShareExport } from "./ShareExport";
 import {
   canListen,
   canSpeak,
@@ -245,6 +246,10 @@ export function ChatScreen({ bubbles, setBubbles }: { bubbles: Bubble[]; setBubb
                 {[...new Set(bubble.toolCalls.map((c) => TOOL_WORDS[c.name] ?? c.name))].join(" · ")}
               </p>
             )}
+            {/* An export made in this answer: get it and share it right here. */}
+            {bubble.toolCalls?.map(exportKindOf).filter((k): k is ExportKind => !!k)
+              .filter((k, j, all) => all.findIndex((o) => o.audience === k.audience && o.language === k.language) === j)
+              .map((kind) => <ShareExport key={`${kind.audience}-${kind.language}`} kind={kind} />)}
             {bubble.sources && bubble.sources.length > 0 && (
               <ul className="bubble-sources" aria-label="Sources">
                 {bubble.sources.map((s) => (

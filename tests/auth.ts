@@ -4,13 +4,15 @@
 // data folder, so my real .env code and data/ are never used.
 
 process.env.APP_ACCESS_CODE = "test-code-1234";
+delete process.env.EXPORT_SKILL_ID; // exports as Markdown: free, no Claude call
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setDataFolders } from "../src/storage.js";
+import { localToday } from "../src/export.js";
+import { saveProfile, setDataFolders } from "../src/storage.js";
 
 const folder = await mkdtemp(join(tmpdir(), "med-auth-test-"));
 setDataFolders(join(folder, "data"), join(folder, "exports"));
@@ -37,7 +39,9 @@ const loginFrom = (device: string, code: string) =>
   });
 
 let passed = 0;
+let total = 0;
 async function check(name: string, test: () => Promise<void>) {
+  total++;
   try {
     await test();
     passed++;
@@ -105,6 +109,33 @@ await check("5 wrong codes -> 429 for that device, even with the right code; oth
   assert.equal((await loginFrom("10.0.0.10", "test-code-1234")).status, 200, "another device");
 });
 
+// --- Exports made on demand (GET /api/exports/:audience/:language) ---
+const exportFile = join(folder, "exports", `family-en-${localToday()}.md`);
+
+await check("export on demand: no cookie -> 401; wrong kind -> 400", async () => {
+  assert.equal((await get("/api/exports/family/en")).status, 401);
+  assert.equal((await get("/api/exports/friends/en", cookie)).status, 400, "audience");
+  assert.equal((await get("/api/exports/family/fr", cookie)).status, 400, "language");
+});
+
+await check("export on demand: made now, sent as a download with today's name", async () => {
+  const res = await get("/api/exports/family/en", cookie);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-disposition") ?? "", new RegExp(`filename="?family-en-${localToday()}\\.md`));
+  assert.match(await res.text(), /Medication summary/);
+});
+
+await check("export on demand: reused while my data hasn't changed, made again after a change", async () => {
+  const first = (await stat(exportFile)).mtimeMs;
+  await get("/api/exports/family/en", cookie).then((r) => r.text());
+  assert.equal((await stat(exportFile)).mtimeMs, first, "same file reused");
+  await new Promise((r) => setTimeout(r, 20));
+  await saveProfile({ name: "Changed", allergies: [], allergy_status: "unknown", notes: [] });
+  const res = await get("/api/exports/family/en", cookie);
+  assert.match(await res.text(), /Changed/);
+  assert.ok((await stat(exportFile)).mtimeMs > first, "made again");
+});
+
 await check("logout clears the cookie", async () => {
   const res = await post("/api/logout", undefined, cookie);
   assert.equal(res.status, 200);
@@ -113,4 +144,4 @@ await check("logout clears the cookie", async () => {
 
 server.close();
 await rm(folder, { recursive: true, force: true });
-console.log(`\n${passed}/8 passed`);
+console.log(`\n${passed}/${total} passed`);

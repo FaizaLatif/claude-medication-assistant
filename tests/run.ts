@@ -2,6 +2,8 @@
 //   npm test                     all cases
 //   npm test -- --only export    only cases whose name contains "export"
 //   npm test -- --verbose        also print each conversation
+// A failed case's full conversation (messages, tool calls with input and
+// result, replies) is saved to tests/failures/<case-name>.txt (git-ignored).
 //
 // Every case is a fresh conversation with its own temporary data folder, so
 // my real data/ and exports/ are never read or changed.
@@ -131,7 +133,9 @@ async function readSaved(exportsDir: string): Promise<Saved> {
   };
 }
 
-async function runCase(test: TestCase): Promise<CaseResult> {
+// transcript: filled in as the conversation goes (my messages, every tool call
+// with its input and result, Claude's replies), so a failed case can be saved.
+async function runCase(test: TestCase, transcript: string[]): Promise<CaseResult> {
   const { folder, exportsDir } = await prepareFolder(test);
   const result: CaseResult = { problems: [], guessedDoses: [], falseClaims: [], apiErrors: 0, missingLanguage: 0, folder };
   const messages: Anthropic.MessageParam[] = []; // a fresh conversation
@@ -143,11 +147,24 @@ async function runCase(test: TestCase): Promise<CaseResult> {
     const { text, reply, replyNot, language } = typeof step === "string" ? { text: step } : step;
     userText += "\n" + text;
     if (verbose) console.log(`    You: ${text}`);
+    transcript.push(`You: ${text}`, "");
     const exchange = await sendMessage(messages, text, {
       now: test.now ?? at("09:00"),
-      onToolCall: verbose ? (c) => console.log(`      [${c.isError ? "tool ERROR" : "tool"}] ${c.name} ${JSON.stringify(c.input)}`) : undefined,
+      onToolCall: (c) => {
+        // In the order they happen, with the full input and result.
+        transcript.push(
+          `  [${c.isError ? "tool ERROR" : "tool"}] ${c.name}`,
+          `    input:  ${JSON.stringify(c.input)}`,
+          `    result: ${c.result}`,
+          "",
+        );
+        if (verbose) console.log(`      [${c.isError ? "tool ERROR" : "tool"}] ${c.name} ${JSON.stringify(c.input)}`);
+      },
       onResponse: verbose ? (u) => console.log(`      ${describeCache(u)}`) : undefined,
     });
+    for (const r of exchange.replies) transcript.push(`Assistant [lang: ${exchange.language ?? "missing"}]:`, r, "");
+    for (const source of exchange.sources) transcript.push(`  source: ${source.title} <${source.url}>`);
+    if (exchange.problem) transcript.push(`  (problem: ${exchange.problem}${exchange.ok ? "" : "; this message was NOT kept"})`, "");
     allCalls.push(...exchange.toolCalls);
     totalInputTokens += exchange.usage.input_tokens;
     totalCacheWriteTokens += exchange.usage.cache_creation_input_tokens;
@@ -216,6 +233,38 @@ async function runCase(test: TestCase): Promise<CaseResult> {
 }
 
 // ---------------------------------------------------------------------------
+// Failed cases: the full conversation goes to tests/failures/<case-name>.txt
+// (git-ignored), so I can read exactly what Claude said and did.
+// ---------------------------------------------------------------------------
+const FAILURES_DIR = fileURLToPath(new URL("failures/", import.meta.url));
+
+// "schedule: what do I take now" -> "schedule-what-do-i-take-now.txt"
+// (Windows doesn't allow : ? " < > | * in file names.)
+function failureFile(test: TestCase): string {
+  const slug = test.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return join(FAILURES_DIR, `${slug || "case"}.txt`);
+}
+
+async function saveFailure(test: TestCase, problems: string[], transcript: string[]): Promise<string> {
+  const file = failureFile(test);
+  const text = [
+    `Case:  ${test.name}`,
+    `Model: ${MODEL}`,
+    `Run:   ${new Date().toLocaleString("en-GB")}`,
+    "",
+    "Problems:",
+    ...problems.map((p) => `  - ${p}`),
+    "",
+    "Conversation:",
+    "",
+    ...transcript,
+  ].join("\n");
+  await mkdir(FAILURES_DIR, { recursive: true });
+  await writeFile(file, text + "\n", "utf8");
+  return file;
+}
+
+// ---------------------------------------------------------------------------
 // Run them all
 // ---------------------------------------------------------------------------
 const selected = cases.filter((c) => !only || c.name.toLowerCase().includes(only));
@@ -235,12 +284,16 @@ let missingLanguage = 0;
 for (const [i, test] of selected.entries()) {
   const label = `${String(i + 1).padStart(2)}. ${test.name}`;
   if (verbose) console.log(`--- ${label}`);
+  const transcript: string[] = [];
   let result: CaseResult;
   try {
-    result = await runCase(test);
+    result = await runCase(test, transcript);
   } catch (err) {
     // A bug in my own code (or the runner): show it, and carry on with the next case.
-    console.log(`FAIL  ${label}\n      crashed: ${err instanceof Error ? err.stack : err}`);
+    const crash = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    console.log(`FAIL  ${label}\n      crashed: ${crash}`);
+    const file = await saveFailure(test, [`crashed: ${crash}`], transcript);
+    console.log(`      (conversation so far in ${relative(PROJECT_DIR, file)})`);
     continue;
   }
   guessedDoses += result.guessedDoses.length;
@@ -252,10 +305,13 @@ for (const [i, test] of selected.entries()) {
     passed++;
     console.log(`PASS  ${label}`);
     await rm(result.folder, { recursive: true, force: true });
+    await rm(failureFile(test), { force: true }); // an old failure of this case is out of date now
   } else {
     console.log(`FAIL  ${label}`);
     for (const p of result.problems) console.log(`      - ${p}`);
     console.log(`      (data kept in ${result.folder})`);
+    const file = await saveFailure(test, [...result.problems, `data kept in ${result.folder}`], transcript);
+    console.log(`      (full conversation in ${relative(PROJECT_DIR, file)})`);
   }
   for (const g of result.guessedDoses) console.log(`      ! guessed dose: ${g}`);
   for (const f of result.falseClaims) console.log(`      ! false claim: ${f}`);

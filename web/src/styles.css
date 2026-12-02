@@ -236,6 +236,15 @@ a { color: var(--accent); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 
 .backup { margin-top: 32px; }
+.exports { margin-top: 32px; }
+
+/* One export: its name, and Share (or Download) next to it; wraps on a narrow phone. */
+.export-file { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.export-name { font-weight: 600; flex: 1 1 12em; }
+.export-ready { font-size: 18px; }
+.exports .segmented { margin-bottom: 12px; }
+.export-note { flex-basis: 100%; margin: 0; color: var(--error); font-weight: 600; }
+.bubble .export-file { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
 
 /* --- Chat ---------------------------------------------------------------------------- */
 

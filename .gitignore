@@ -12,3 +12,6 @@ exports/
 
 # Built web app (re-created with npm --prefix web run build)
 dist/
+
+# Conversations of failed test cases (re-created by npm test)
+tests/failures/

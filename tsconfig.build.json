@@ -1,0 +1,14 @@
+// For `npm run build`: turns src/*.ts into plain JavaScript in dist/, so
+// production runs with `node` (no tsx). The normal tsconfig.json only checks
+// types (noEmit) and also covers tests/ and scripts/.
+// dist/ is at the same depth as src/, so paths like ../data/ still work.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "src",
+    "sourceMap": true
+  },
+  "include": ["src"]
+}

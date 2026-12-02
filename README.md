@@ -72,18 +72,38 @@ Create a .env file in the project root (never commit it):
 ANTHROPIC_API_KEY=sk-ant-...
 APP_ACCESS_CODE=choose-a-long-code   (the code to open the web app; the server won't start without it)
 # Optional:
+# DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
+#                             (a Postgres database, e.g. Neon; without it the data is kept in data/*.json)
 # MODEL=claude-haiku-5-5
 # EXPORT_SKILL_ID=skill_...   (from `npm run upload-skill`, for PDF exports)
+# PORT=3001                   (the port of the API / the production app)
+# HOST=0.0.0.0                (who can connect; default: 127.0.0.1 in development, 0.0.0.0 in production)
 
-Then:
+Then, while developing:
 
 Command	What it starts
-npm run dev	the web app + API → open the address Vite prints
+npm run dev	the web app + API, with live reload → open the address Vite prints (port 5173)
 npm start	the terminal chat
 npm test	the test conversations
-npm run test:auth	the access code checks (free, no Claude call)
+npm run test:auth	the access code and export checks (free, no Claude call)
+npm run import-json	copy data/*.json into the database (DATABASE_URL), once
+npm run typecheck	type-check the server, tests and web app
 
-Your data is stored in data/ and your exports in exports/. Both are git-ignored.
+Production build (everything on one port):
+
+Command	What it does
+npm run build	builds the web app (web/dist/) and the server (dist/)
+npm run start:prod	runs the built app with NODE_ENV=production on PORT (default 3001) → open http://localhost:3001, or http://<this computer's IP>:3001 on a phone on the same Wi-Fi
+
+Run npm run build again after changing the code; start:prod doesn't reload by itself.
+
+Where the data lives:
+
+Without DATABASE_URL: JSON files in data/ (medications.json, profile.json, settings.json).
+With DATABASE_URL: Postgres. The tables (medications, profile, settings) are created on the first start.
+To move existing data/*.json into the database once: npm run import-json. Running it again copies nothing twice and never overwrites what's in the database.
+
+The tests always use temporary JSON folders, never your data or database. Exports are made on demand (exports/ is only a short-lived cache). data/, exports/ and the build folders are git-ignored.
 
 API
 Endpoint	Purpose	Calls Claude?
@@ -93,10 +113,12 @@ POST /api/chat	send a message, get the reply (and its language)	yes
 POST /api/chat/reset	start a new conversation	no
 GET /api/schedule/today	today's schedule	no
 GET /api/medications?status=current|stopped|all	the medication list	no
-GET /api/exports/:filename	download an export	no
+GET /api/exports/:audience/:language	an up-to-date export, e.g. /api/exports/doctor/pt (made now, or reused if made since the data last changed)	only to make a new PDF
 GET /api/backup	download all data as JSON	no
 
 All endpoints except login and logout need the login cookie (401 without it). The web app then asks for the access code.
+
+In production, every other (non-/api) address returns the web app's index.html.
 
 The schedule and list screens read the data directly, so they're instant and free. Only the chat uses Claude.
 

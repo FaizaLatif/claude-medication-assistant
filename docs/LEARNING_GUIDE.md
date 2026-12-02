@@ -423,6 +423,90 @@ phone: GET /api/medications  + cookie ──> requireLogin: signature OK and not
 - **The chat tests don't log in**: they call `sendMessage()` directly. The lock has its own free test,
   `npm run test:auth` (8 checks, no Claude call, its own code and an empty temporary data folder).
 
+### The production build *(my chat "Step 18b")*
+
+**Development vs production.** While I'm coding, two programs run (`npm run dev`): Vite serves the page with
+live reload on 5173 and forwards `/api` to the server on 3001. For real use, it's **one** program on **one** port:
+
+```
+npm run build       web/ ──Vite──> web/dist/  (index.html + assets/index-<hash>.js, manifest, icons)
+                    src/ ──tsc───> dist/      (plain JavaScript: runs with `node`, no tsx)
+npm run start:prod  node dist/server.js  with NODE_ENV=production
+                    ├─ /api/...      my API (same code, same login)
+                    ├─ /assets/... , /manifest.webmanifest, icons   files from web/dist/
+                    └─ any other address  -> index.html (the app decides what to show)
+```
+
+- **`tsconfig.build.json`** extends my normal config, but writes JavaScript (`noEmit: false`) for `src/` only.
+  `dist/` is at the same depth as `src/`, so `new URL("../data/", import.meta.url)` still finds `data/`.
+- **Caching:** files in `assets/` have a hash in their name, so the phone may keep them for a year (a new build
+  makes new names). `index.html`, the manifest and icons say `no-cache`: always check for a newer one.
+- **Where it listens:** production listens on the whole network (`0.0.0.0`), so the phone opens
+  `http://<PC's IP>:3001` directly. Development stays on `127.0.0.1` behind Vite. `HOST` overrides both.
+- It refuses to start if `web/dist/` is missing ("run npm run build"), and it doesn't reload: build again after
+  changes.
+- **PWA:** already done in Step 17 (manifest, icons, iPhone tags in `web/public/` + `index.html`); the build
+  copies them. Still no service worker (no `vite-plugin-pwa`), so **nothing from `/api` is ever stored
+  offline**: my medicines always come fresh from the server.
+
+**Sharing exports** (`web/src/ShareExport.tsx`).
+
+- In Chat, under an answer that made an export, and in **Medicines → Share my history** (For family / For the
+  doctor, English / Português).
+- **Two taps** *(changed in Step 18c)*: **Make PDF** (the server makes an up-to-date one; can take a minute),
+  then **Share**. Safari only opens the share sheet straight after a tap, not a minute later.
+- **Share** gives the PDF *file* to the phone's share sheet (WhatsApp, email…) with the **Web Share API**:
+  `navigator.canShare({ files })` checks it's possible, `navigator.share({ files })` opens the sheet.
+- If sharing files isn't possible (a computer, or **no HTTPS**), it shows **Save file** instead.
+  ⚠️ Like the mic, sharing needs HTTPS: over `http://192.168.…` the phone shows Save file.
+
+### The database (Postgres on Neon) *(my chat "Step 18c")*
+
+**Why:** an online server's disk is **temporary**: it's wiped on every restart or new deploy. JSON files there
+would lose my medicines. A database (Postgres, hosted by Neon) keeps them.
+
+**Same functions, two places** (`src/storage.ts`). The rest of the app still just calls `loadMedications()`,
+`saveMedications()`, `loadProfile()`… and doesn't know where the data is:
+
+| `DATABASE_URL` in `.env` | Where the data lives |
+|---|---|
+| not set | JSON files in `data/`, as before |
+| set | Postgres, through `src/db.ts` (the `pg` library, a *pool* of up to 5 connections) |
+| (tests: `setDataFolders()`) | **always** JSON in a temporary folder, even if `DATABASE_URL` is set |
+
+**The tables** are created on first use (`CREATE TABLE IF NOT EXISTS`). The server connects at startup, prints
+`Data: Postgres (DATABASE_URL)` or `Data: JSON files in …`, and stops with a clear message if the database
+can't be reached.
+
+| Table | Rows | Columns |
+|---|---|---|
+| `medications` | one per medicine | `id` (primary key), `position` (the list's order), `data` (**jsonb**), `updated_at` |
+| `profile` | one (`id = 1`) | `data` (jsonb), `updated_at` |
+| `settings` | one (`id = 1`) | `data` (jsonb), `updated_at` |
+
+- **jsonb** = JSON stored by Postgres. Each medicine keeps all its fields as one JSON value, like in the file,
+  so a new optional field needs no table change.
+- **Saving medicines = one SQL statement**: `INSERT … ON CONFLICT (id) DO UPDATE` ("insert, or replace the row
+  with the same id"). It **never deletes** rows: medicines are never deleted (rule 4), so even a bug that
+  passed a shorter list can't lose any.
+- **An empty database** gives an empty profile and the default settings, **without writing them**, so the
+  import can still copy my real ones in.
+- **`$1` parameters**: values go to Postgres separately from the SQL text (`query(sql, [value])`), never
+  pasted into it. That's what stops "SQL injection".
+
+**Moving my data in once:** `npm run import-json` (`scripts/import-json.ts`). It reads `data/*.json` (never
+changes them) and copies with `ON CONFLICT DO NOTHING`: a medicine whose id is already there, or an existing
+profile/settings row, is skipped. Running it twice copies nothing twice and never overwrites changes made in
+the app. It prints e.g. `Medicines: 8 copied, 0 already there.`
+
+**Exports, made on demand.** Old export files can't be trusted online (wiped on restart). So
+`GET /api/exports/doctor/pt` makes an up-to-date one (`freshExport()` in `src/export.ts`), **unless** one was
+made *after my data last changed* (e.g. a moment ago in the chat): then it sends that one, so I don't pay for
+a second PDF. `exports/` is now only a short-lived cache. `storage.ts` remembers the time of the last save.
+
+**How I checked the SQL without a database:** PGlite (real Postgres compiled to WebAssembly, in memory) ran
+the exact queries: tables, save/load, update, "never deletes", and the import twice (8 copied, then 0).
+
 ### Key vocabulary
 
 - **System prompt**: standing instructions for Claude ("you never give dosing advice").
@@ -455,6 +539,9 @@ npm run dev          # server + web app together; open http://localhost:5173 (Ct
                      #   on the phone (same Wi-Fi): the "Network:" address it prints
 npm run icons        # re-draw the app icons in web/public/ (after changing scripts/make-icons.ts)
 npm run test:auth    # check the access code lock (free, no Claude call)
+npm run build        # production build: web/dist/ + dist/
+npm run start:prod   # run the build on ONE port (PORT, default 3001); build again after changes
+npm run import-json  # copy data/*.json into the database (DATABASE_URL); safe to run twice
 npm install --prefix web       # install the web app's packages (once, or after cloning)
 npm --prefix web run build     # make the finished web app in web/dist/ (not needed for npm run dev)
 npm run typecheck    # check my code for type errors (no API call, free)
@@ -472,7 +559,8 @@ git log --oneline    # list of my snapshots
 ## 3. Rules I never break
 
 1. **Never commit or share `.env`.** I only tell Claude "I updated .env", never the key.
-2. **My real medication data stays in `data/`**, which Git ignores. Tests use *fictional* data.
+2. **My real medication data stays in `data/` or my own database** (never in Git; `DATABASE_URL` lives only
+   in `.env`). Tests use *fictional* data in temporary folders.
 3. **The assistant never guesses a dose** and never gives medical advice. It only organises what the doctor said.
 4. **Nothing is deleted**: stopping a medicine sets `status: "stopped"` with a date and reason.
 5. **Commit after every step that works.** Small commits = easy to undo.
@@ -672,6 +760,11 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
     picks the best voice for it. The setting is now only "Microphone language" (folded away in Medicines).
   - ✅ Access code *(my chat "Step 18a")*: `APP_ACCESS_CODE`, signed 90-day cookie, rate limiting, Log out.
     See "The access code" in section 1.
+  - ✅ Production build *(my chat "Step 18b")*: `npm run build` + `npm run start:prod`, one port, and a Share
+    button for exports (Download where sharing isn't possible). See "The production build" in section 1.
+  - ✅ Postgres (Neon) *(my chat "Step 18c")*: `DATABASE_URL` → database, otherwise JSON files; tables made on
+    start; `npm run import-json`; exports made on demand. See "The database" in section 1.
+    ⬜ Create the Neon database, add `DATABASE_URL`, run `npm run import-json`.
   - ⬜ HTTPS (real certificate), so the code and cookie are encrypted, the cookie becomes `Secure`, and it
     installs on Android.
 - ⬜ **Step 17: Beyond the course**: add a medicine from a photo/PDF of a prescription, always with a confirmation step.
