@@ -1,6 +1,8 @@
 // The frame of the app: the current screen, and the tab bar at the bottom.
 import { useEffect, useState, type ReactNode } from "react";
+import { logout, whenLoginNeeded } from "./api";
 import { ChatScreen, loadBubbles, saveBubbles, type Bubble } from "./ChatScreen";
+import { LoginScreen } from "./LoginScreen";
 import { MedicinesScreen } from "./MedicinesScreen";
 import { TodayScreen } from "./TodayScreen";
 
@@ -37,12 +39,37 @@ export function App() {
   const [bubbles, setBubbles] = useState<Bubble[]>(loadBubbles);
   useEffect(() => saveBubbles(bubbles), [bubbles]);
 
+  // Locked = the server said 401. Then only the access code screen is shown.
+  const [locked, setLocked] = useState(false);
+  useEffect(() => whenLoginNeeded(() => setLocked(true)), []);
+
+  async function logOut() {
+    try {
+      await logout();
+    } catch {
+      /* server unreachable: still lock this screen */
+    }
+    setBubbles([]); // don't leave my conversation on the screen
+    setLocked(true);
+  }
+
+  if (locked) {
+    return (
+      <LoginScreen
+        onOpen={() => {
+          setLocked(false);
+          setTab("today"); // after login, always start on Today
+        }}
+      />
+    );
+  }
+
   return (
     <div className="app">
       <main className="screen">
         {tab === "today" && <TodayScreen onOpenChat={() => setTab("chat")} />}
         {tab === "chat" && <ChatScreen bubbles={bubbles} setBubbles={setBubbles} />}
-        {tab === "medicines" && <MedicinesScreen />}
+        {tab === "medicines" && <MedicinesScreen onLogOut={logOut} />}
       </main>
 
       <nav className="tabbar" aria-label="Screens">

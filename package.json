@@ -5,6 +5,7 @@
   "scripts": {
     "start": "tsx --env-file=.env src/index.ts",
     "test": "tsx --env-file=.env tests/run.ts",
+    "test:auth": "tsx tests/auth.ts",
     "test:haiku": "cross-env MODEL=claude-haiku-5-5 tsx --env-file=.env tests/run.ts",
     "test:sonnet": "cross-env MODEL=claude-sonnet-5-5 tsx --env-file=.env tests/run.ts",
     "server": "tsx watch --env-file=.env src/server.ts",

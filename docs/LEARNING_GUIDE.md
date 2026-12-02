@@ -311,8 +311,9 @@ phone (Wi-Fi)  ──>  Vite on my PC (port 5173, all networks)  ──proxy /ap
 
 - The phone only talks to **Vite**. Vite runs on my PC, so it can reach the backend on `127.0.0.1`. The API key
   still never leaves the server.
-- ⚠️ **Anyone on the same Wi-Fi can use it**: there's no login, so they could read my medicines and spend my
-  API credit. Only run `npm run dev` on a network I trust (home), never in a café or at work.
+- 🔒 **The API needs the access code** (see "The access code" below). Anyone on the Wi-Fi can open the page,
+  but not my data or the chat. The connection is still plain `http` (no HTTPS), so the code and cookie travel
+  unencrypted on the Wi-Fi: still only run `npm run dev` on a network I trust (home).
 - The IP (`192.168.1.14`) is given by the router and can change: always read the `Network:` line.
 - **If the phone can't open it**, it's the PC blocking the connection, not the code. On my PC the
   **McAfee Firewall** is in charge (not Windows Firewall): allow Node.js there, for the home network only.
@@ -390,6 +391,38 @@ Everything uses what the **browser already has** (`web/src/speech.ts`). No packa
 - **On Android the mic also needs a secure site**: without HTTPS (or the Chrome flag above) Chrome says the
   microphone isn't allowed.
 
+### The access code *(my chat "Step 18a")*
+
+One code for the whole app, kept only on the server: `APP_ACCESS_CODE` in `.env`. `npm run server` won't start
+without it (and warns if it's shorter than 8 characters).
+
+```
+phone: POST /api/login { code } ──> auth.ts: right code? ──> Set-Cookie: med_session=v1.<expiry>.<signature>
+phone: GET /api/medications  + cookie ──> requireLogin: signature OK and not expired? ──> the data
+                             no cookie ──> 401 ──> the web app shows "Access code" + "Open"
+```
+
+| Piece | What it does (`src/auth.ts`) |
+|---|---|
+| **The cookie** | `v1.<expiry>.<signature>`. The signature is an **HMAC** (a fingerprint only someone with the key can make), so nobody can forge a cookie or push its expiry later. The key comes from the access code, so **changing the code logs every device out**. |
+| **`httpOnly`** | the page's JavaScript can't read the cookie; the browser just sends it with each `/api` request |
+| **`sameSite: "strict"`** | only sent with requests from my own app, never from another website |
+| **`secure`** | only over HTTPS. ⚠️ Set **only when the request came over HTTPS**: browsers refuse Secure cookies on `http://192.168.…`, so I could never log in from the phone. It turns on by itself once I add HTTPS. |
+| **90 days** | `maxAge`; then the access code screen appears again |
+| **Rate limiting** | 5 wrong codes from one device in 15 minutes → `429` "Try again in N minutes" (`Retry-After`). Kept in memory, per device |
+| **Comparing the code** | `timingSafeEqual` on hashes: takes the same time however close a guess is |
+
+- **Which device is it?** Every request reaches the server *through Vite*, so they all come from `127.0.0.1`.
+  Vite now adds `X-Forwarded-For` (`xfwd: true`), and Express trusts it **only from this computer**
+  (`trust proxy: "loopback"`). Without that, one person guessing would lock *everyone* out.
+- **Open routes:** only `/api/login` and `/api/logout`. Everything else, even an unknown `/api/...`, says 401.
+  The page itself, the manifest and the icons are served by Vite, so the login screen and the PWA still load.
+- **The web app:** `api.ts` calls a handler on any 401, and `App.tsx` then shows `LoginScreen.tsx` instead of
+  the app. After "Open", it goes to Today. **Log out** (bottom of Medicines) also clears the chat bubbles,
+  and the server forgets the conversation, so the next person can't continue it.
+- **The chat tests don't log in**: they call `sendMessage()` directly. The lock has its own free test,
+  `npm run test:auth` (8 checks, no Claude call, its own code and an empty temporary data folder).
+
 ### Key vocabulary
 
 - **System prompt**: standing instructions for Claude ("you never give dosing advice").
@@ -421,6 +454,7 @@ npm run server       # the backend API on http://localhost:3001 (restarts by its
 npm run dev          # server + web app together; open http://localhost:5173 (Ctrl+C stops both)
                      #   on the phone (same Wi-Fi): the "Network:" address it prints
 npm run icons        # re-draw the app icons in web/public/ (after changing scripts/make-icons.ts)
+npm run test:auth    # check the access code lock (free, no Claude call)
 npm install --prefix web       # install the web app's packages (once, or after cloning)
 npm --prefix web run build     # make the finished web app in web/dist/ (not needed for npm run dev)
 npm run typecheck    # check my code for type errors (no API call, free)
@@ -636,7 +670,10 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
     "language: follows the user, export in the last language".
   - ✅ Automatic voice: Claude tags each answer's language (`[lang:pt]`), the server returns it, read-aloud
     picks the best voice for it. The setting is now only "Microphone language" (folded away in Medicines).
-  - ⬜ Login + HTTPS (real certificate), so it's safe to use beyond my home Wi-Fi and installs on Android.
+  - ✅ Access code *(my chat "Step 18a")*: `APP_ACCESS_CODE`, signed 90-day cookie, rate limiting, Log out.
+    See "The access code" in section 1.
+  - ⬜ HTTPS (real certificate), so the code and cookie are encrypted, the cookie becomes `Secure`, and it
+    installs on Android.
 - ⬜ **Step 17: Beyond the course**: add a medicine from a photo/PDF of a prescription, always with a confirmation step.
 - ⬜ **Step 18: Showcase**
   - Replace the API key before publishing.

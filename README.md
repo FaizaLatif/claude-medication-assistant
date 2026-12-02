@@ -70,6 +70,7 @@ npm --prefix web install
 Create a .env file in the project root (never commit it):
 
 ANTHROPIC_API_KEY=sk-ant-...
+APP_ACCESS_CODE=choose-a-long-code   (the code to open the web app; the server won't start without it)
 # Optional:
 # MODEL=claude-haiku-5-5
 # EXPORT_SKILL_ID=skill_...   (from `npm run upload-skill`, for PDF exports)
@@ -80,17 +81,22 @@ Command	What it starts
 npm run dev	the web app + API → open the address Vite prints
 npm start	the terminal chat
 npm test	the test conversations
+npm run test:auth	the access code checks (free, no Claude call)
 
 Your data is stored in data/ and your exports in exports/. Both are git-ignored.
 
 API
 Endpoint	Purpose	Calls Claude?
-POST /api/chat	send a message, get the reply	yes
+POST /api/login	{ code } → sets the login cookie (90 days); 5 wrong codes = 15-minute wait	no
+POST /api/logout	clears the cookie and the conversation	no
+POST /api/chat	send a message, get the reply (and its language)	yes
 POST /api/chat/reset	start a new conversation	no
 GET /api/schedule/today	today's schedule	no
 GET /api/medications?status=current|stopped|all	the medication list	no
 GET /api/exports/:filename	download an export	no
 GET /api/backup	download all data as JSON	no
+
+All endpoints except login and logout need the login cookie (401 without it). The web app then asks for the access code.
 
 The schedule and list screens read the data directly, so they're instant and free. Only the chat uses Claude.
 

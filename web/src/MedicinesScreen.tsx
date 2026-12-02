@@ -47,7 +47,7 @@ function whenToTake(m: Medication): string {
   return "When needed";
 }
 
-export function MedicinesScreen() {
+export function MedicinesScreen({ onLogOut }: { onLogOut: () => void }) {
   const [filter, setFilter] = useState<Filter>("current");
   const [medicines, setMedicines] = useState<Medication[]>();
   const [error, setError] = useState<string>();
@@ -114,6 +114,13 @@ export function MedicinesScreen() {
       </section>
 
       <MicLanguage />
+
+      {/* Discreet, at the very bottom: on this device, ask for the access code again. */}
+      <p className="logout">
+        <button className="button button-secondary button-small" onClick={onLogOut}>
+          Log out
+        </button>
+      </p>
     </>
   );
 }

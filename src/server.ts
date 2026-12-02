@@ -4,6 +4,9 @@
 // storage.ts): nothing is copied. Only the "outer loop" is different:
 // instead of reading the keyboard, it answers HTTP requests.
 //
+//   POST /api/login         { code }     -> session cookie (see auth.ts); open to all
+//   POST /api/logout                     -> clears the cookie and the chat
+//   (all the routes below need the cookie: 401 without it)
 //   POST /api/chat          { message }  -> { reply, language, toolCalls, sources }
 //                                           (language = the reply's, e.g. "pt"; null if Claude didn't say)
 //   POST /api/chat/reset                 -> starts a new conversation
@@ -12,15 +15,16 @@
 //   GET  /api/exports/:filename          -> downloads a file from exports/
 //   GET  /api/backup                     -> all my data as one JSON file
 //
-// Listens only on THIS computer (127.0.0.1): there is no login yet, and it
-// serves my medical data. During `npm run dev`, the Vite dev server shares the
-// app on my Wi-Fi and forwards /api here, so devices on the same network can
-// reach it through Vite (see web/vite.config.ts).
+// Listens only on THIS computer (127.0.0.1). During `npm run dev`, the Vite
+// dev server shares the app on my Wi-Fi and forwards /api here, so devices on
+// the same network reach it through Vite (see web/vite.config.ts). That's why
+// everything except login needs the access code (APP_ACCESS_CODE in .env).
 
 import express, { type ErrorRequestHandler } from "express";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { MODEL, sendMessage, type Message } from "./agent.js";
+import { accessCodeProblem, login, logout, requireLogin } from "./auth.js";
 import { localToday } from "./export.js";
 import { getExportsDir, loadMedications, loadProfile, loadSettings } from "./storage.js";
 import { getSchedule, listMedications } from "./tools.js";
@@ -43,7 +47,21 @@ const ChatBody = z.object({ message: z.string().trim().min(1, "message must not 
 const StatusQuery = z.object({ status: z.enum(["current", "stopped", "all"]).default("current") });
 
 export const app = express();
+// Every request comes through the Vite proxy on this computer. Trust what it
+// says (X-Forwarded-For / -Proto) ONLY from this computer, so req.ip is the
+// real device (for rate limiting) and req.secure is true over HTTPS.
+app.set("trust proxy", "loopback");
 app.use(express.json());
+
+// --- The lock (auth.ts): login/logout are open, everything else needs the cookie ---
+
+app.post("/api/login", login);
+app.post("/api/logout", async (req, res) => {
+  // Also forget the chat, so whoever logs in next can't continue my conversation.
+  await oneAtATime(async () => { messages = []; });
+  logout(req, res);
+});
+app.use("/api", requireLogin);
 
 // --- Chat (calls Claude) -----------------------------------------------------
 
@@ -140,6 +158,12 @@ app.use(onError);
 // Only when this file is run directly (npm run server), so a test script can
 // import `app` without starting a server on port 3001.
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const problem = accessCodeProblem();
+  if (problem?.fatal) {
+    console.error(problem.message);
+    process.exit(1);
+  }
+  if (problem) console.warn(`Warning: ${problem.message}`);
   const port = Number(process.env.PORT) || 3001;
   app.listen(port, "127.0.0.1", () => {
     console.log(`Medication assistant API on http://localhost:${port} (model: ${MODEL})`);

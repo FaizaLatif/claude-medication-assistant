@@ -58,6 +58,13 @@ export interface ChatAnswer {
 // A problem worth showing to me, in plain words.
 export class ApiError extends Error {}
 
+// The server said 401: no valid login cookie. App.tsx registers what to do
+// (show the access code screen), so every screen gets it for free.
+let onLoginNeeded: (() => void) | undefined;
+export function whenLoginNeeded(handler: () => void): void {
+  onLoginNeeded = handler;
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -68,6 +75,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   // The server answers errors as { "error": "..." }; the Vite proxy answers
   // with 502/504 and no JSON when the server isn't running.
   const body = await response.json().catch(() => undefined);
+  if (response.status === 401 && url !== "/api/login") onLoginNeeded?.();
   if (!response.ok) {
     throw new ApiError(body?.error ?? "Can't reach the assistant. Is it running? (npm run dev)");
   }
@@ -87,6 +95,16 @@ export const sendChat = (message: string) =>
   });
 
 export const resetChat = () => request<{ ok: true }>("/api/chat/reset", { method: "POST" });
+
+// The server checks the code and sets the login cookie (the page never sees it).
+export const login = (code: string) =>
+  request<{ ok: true }>("/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+
+export const logout = () => request<{ ok: true }>("/api/logout", { method: "POST" });
 
 // --- Words shared by the screens ---------------------------------------------
 

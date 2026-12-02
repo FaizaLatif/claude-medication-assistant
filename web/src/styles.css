@@ -295,6 +295,25 @@ a { color: var(--accent); }
 /* --- Voice ------------------------------------------------------------------------------ */
 
 .voice-settings { display: grid; gap: 4px; margin-bottom: 16px; }
+/* --- Login ------------------------------------------------------------------------------ */
+
+.login { padding-bottom: 24px; } /* no tab bar on this screen */
+.login-form { display: grid; gap: 12px; max-width: 420px; }
+.login-form label { font-weight: 700; }
+.login-form input {
+  min-height: 56px;
+  padding: 12px 14px;
+  border: 2px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.login-form input:focus { border-color: var(--accent); outline: none; }
+.login-form .notice { margin: 0; }
+
+.logout { margin: 32px 0 0; }
+
 /* Microphone language: folded away at the bottom of Medicines. */
 .settings { margin-top: 32px; }
 .settings summary { min-height: 48px; display: flex; align-items: center; color: var(--muted); font-size: 18px; cursor: pointer; }
