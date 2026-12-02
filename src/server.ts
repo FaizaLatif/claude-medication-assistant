@@ -4,7 +4,8 @@
 // storage.ts): nothing is copied. Only the "outer loop" is different:
 // instead of reading the keyboard, it answers HTTP requests.
 //
-//   POST /api/chat          { message }  -> { reply, toolCalls, sources }
+//   POST /api/chat          { message }  -> { reply, language, toolCalls, sources }
+//                                           (language = the reply's, e.g. "pt"; null if Claude didn't say)
 //   POST /api/chat/reset                 -> starts a new conversation
 //   GET  /api/schedule/today             -> today's schedule (no Claude call)
 //   GET  /api/medications?status=current|stopped|all  (no Claude call)
@@ -57,6 +58,7 @@ app.post("/api/chat", async (req, res) => {
   const result = await oneAtATime(() => sendMessage(messages, body.data.message));
   const answer = {
     reply: result.replies.join("\n\n"),
+    language: result.language ?? null, // the web app reads the reply aloud in this language
     toolCalls: result.toolCalls,
     sources: result.sources,
     ...(result.problem ? { problem: result.problem } : {}),

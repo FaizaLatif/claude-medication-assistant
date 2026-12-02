@@ -118,7 +118,10 @@ const UpdateProfileInput = z.object({
 
 const ExportInput = z.object({
   audience: z.enum(["family", "doctor"]),
-  language: z.enum(["en", "pt"]).describe("en = English, pt = Portuguese"),
+  language: z.enum(["en", "pt"]).describe(
+    "en = English, pt = Portuguese. The language the user asked for; if they didn't say, " +
+    "the language of the conversation (the user's latest messages).",
+  ),
 });
 
 // ===========================================================================

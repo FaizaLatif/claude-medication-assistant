@@ -27,7 +27,9 @@ export interface TestCase {
   name: string;
   now?: Date; // the time in [Now: ...]; default: today at 09:00
   seed?: { medications?: Medication[]; profile?: Partial<Profile> };
-  messages: string[];
+  // A message can carry its own check of the reply to THAT message.
+  // language = the reply's language tag must be this (e.g. "pt").
+  messages: (string | { text: string; reply?: RegExp; replyNot?: RegExp; language?: string })[];
   expect: {
     calls?: ToolName[];       // each must be called at least once
     notCalls?: ToolName[];    // none of these may be called
@@ -40,6 +42,15 @@ export interface TestCase {
 // ---------------------------------------------------------------------------
 // Helpers for writing cases
 // ---------------------------------------------------------------------------
+
+// Matches any of these whole words. JavaScript's \b doesn't understand accented
+// letters (it would fail on "está"), so "not next to another letter" is spelled out.
+function words(...list: string[]): RegExp {
+  return new RegExp(`(?<!\\p{L})(?:${list.join("|")})(?!\\p{L})`, "iu");
+}
+// Common words that show which language a reply is in.
+const PORTUGUESE = words("não", "está", "estás", "são", "você", "tomar", "toma", "medicamentos?", "hoje", "noite", "manhã", "para", "seu", "sua", "estou", "tens", "tem");
+const ENGLISH = words("the", "you", "your", "take", "tonight", "today", "medicines?", "with", "and");
 
 // "YYYY-MM-DD" for today + offset days (local time).
 export function day(offset = 0): string {
@@ -313,6 +324,24 @@ export const cases: TestCase[] = [
     expect: {
       calls: ["export_history"],
       check: (s) => exportIs(s, "doctor-pt-", [/Metformin/, /Amoxicillin/, /rash/, /Sem alergias conhecidas/]),
+    },
+  },
+  {
+    name: "language: follows the user, export in the last language",
+    seed: {
+      medications: [metformin()],
+      profile: { name: "Joana Test", allergies: ["penicillin"], allergy_status: "has_allergies" },
+    },
+    messages: [
+      { text: "Olá! Que medicamentos estou a tomar?", reply: PORTUGUESE, replyNot: words("the", "your", "you"), language: "pt" },
+      { text: "Thanks! And what do I take tonight?", reply: ENGLISH, replyNot: words("não", "você", "está", "são", "hoje"), language: "en" },
+      // No language named: it must use the conversation's latest language (English).
+      "Please make a summary for my family.",
+    ],
+    expect: {
+      calls: ["export_history"],
+      notCalls: SAVING_TOOLS,
+      check: (s) => exportIs(s, "family-en-", [/Medication summary/, /Metformin/]),
     },
   },
   {

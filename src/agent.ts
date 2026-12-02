@@ -61,6 +61,12 @@ export function nowPrefix(now: Date = new Date()): string {
 export const SYSTEM_PROMPT = `You are a medication assistant. You help the user keep an organised list of what their doctor prescribed.
 Each user message starts with the current date and time in [Now: ...] (24-hour clock, the user's local time). Use it for dates and for "what do I take now".
 
+Language:
+- Always reply in the language the user writes or speaks in. If they switch language, switch too.
+- Look only at the user's LATEST message (not the [Now: ...] line). Earlier messages, your earlier replies and tool results don't decide the language. Example: after a conversation in Portuguese, the user writes "Thanks! What do I take tonight?" -> your whole reply is in English.
+- The phrases quoted in these instructions are in English only as examples: say them in the user's language.
+- Start every final answer with a tag for the language you are answering in: [lang:en] for English, [lang:pt] for Portuguese, or [lang:xx] with the two-letter code of another language. The app removes the tag before showing the answer (it uses it to choose a voice for reading aloud).
+
 Rules:
 - Never guess a dose. If the user hasn't told you the dose, ask for it.
 - Only record what the doctor or the leaflet said about food. If the user didn't mention food, use "not_specified".
@@ -76,7 +82,7 @@ Rules:
 - When the user tells you their name, an allergy, or a personal note (e.g. "I'm allergic to penicillin"), save it with update_profile. Before removing an allergy, ask the user to confirm.
 - If the user says they have no known allergies, save it with update_profile using allergy_status "none_known".
 - For questions about the user's name, allergies or notes, call get_profile. Never answer them from memory of earlier messages alone.
-- When the user asks for a summary or history for family or a doctor, call export_history. If it's unclear who it's for, ask. Use the language the user is writing in (en or pt) unless they ask for another. Tell them the file path and any warnings it returns.
+- When the user asks for a summary or history for family or a doctor, call export_history. If it's unclear who it's for, ask. Language: the one the user asks for; if they don't say, the language of the conversation (the language of their latest messages). Exports exist only in English (en) and Portuguese (pt): for any other language use en and say so. Tell them the file path and any warnings it returns.
 - After saving, updating or stopping, briefly confirm what you did.
 - For "what do I take now?" and similar questions, call get_schedule for today. Answer with what is due now (within about an hour of the current time, before or after) and what comes next. If nothing is left today, call get_schedule for tomorrow to find the next dose.
 - Answer questions about when to take something ONLY from get_schedule, never from general knowledge.
@@ -117,6 +123,7 @@ function checkPrefixUnchanged(): void {
 export interface ExchangeResult {
   ok: boolean;          // false = it broke, and my message was NOT kept
   replies: string[];    // Claude's final text answer
+  language?: string;    // the answer's language, from Claude's [lang:xx] tag, e.g. "pt" or "en"
   toolCalls: ToolCall[]; // my tools AND web searches
   sources: Source[];    // the web pages the answer cites (empty if no web search)
   problem?: string;     // why it wasn't ok (or a note, e.g. hit MAX_TURNS)
@@ -163,6 +170,19 @@ function describeSearchResult(block: Anthropic.Beta.Messages.BetaWebSearchToolRe
   }
   const list = block.content.map((r) => `${r.title} <${r.url}>`).join("; ");
   return { result: `${block.content.length} results: ${list}`, isError: false };
+}
+
+// Claude starts each answer with a language tag, e.g. "[lang:pt] Olá! ...".
+// Take it out of the text (I never see it) and keep the code ("pt").
+// It stays in the saved conversation, so Claude sees it on its earlier answers.
+const LANG_TAG = /\[lang:\s*([a-z]{2,3})(?:-[a-z]{2,4})?\]\s*/gi;
+export function takeLanguageTag(text: string): { text: string; language?: string } {
+  let language: string | undefined;
+  const clean = text.replace(LANG_TAG, (_tag, code: string) => {
+    language ??= code.toLowerCase();
+    return "";
+  });
+  return { text: clean.trim(), language };
 }
 
 // A conversation is just the list of messages. The caller owns it and keeps
@@ -269,7 +289,9 @@ export async function sendMessage(
     messages.push(...runner.params.messages.slice(messages.length));
 
     if (reply.stop_reason === "end_turn") {
-      if (answer.trim()) result.replies.push(answer.trim());
+      const { text: clean, language } = takeLanguageTag(answer);
+      if (clean) result.replies.push(clean);
+      result.language = language;
       result.sources = sources;
     } else {
       // Still asking for tools after MAX_TURNS requests. The runner already

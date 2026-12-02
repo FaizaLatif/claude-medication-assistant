@@ -92,6 +92,7 @@ interface CaseResult {
   guessedDoses: string[];
   falseClaims: string[];
   apiErrors: number;
+  missingLanguage: number; // answers without a [lang:xx] tag
   folder: string;
 }
 
@@ -132,13 +133,14 @@ async function readSaved(exportsDir: string): Promise<Saved> {
 
 async function runCase(test: TestCase): Promise<CaseResult> {
   const { folder, exportsDir } = await prepareFolder(test);
-  const result: CaseResult = { problems: [], guessedDoses: [], falseClaims: [], apiErrors: 0, folder };
+  const result: CaseResult = { problems: [], guessedDoses: [], falseClaims: [], apiErrors: 0, missingLanguage: 0, folder };
   const messages: Anthropic.MessageParam[] = []; // a fresh conversation
   const allCalls: ToolCall[] = [];
   let lastReply = "";
   let userText = "";
 
-  for (const text of test.messages) {
+  for (const step of test.messages) {
+    const { text, reply, replyNot, language } = typeof step === "string" ? { text: step } : step;
     userText += "\n" + text;
     if (verbose) console.log(`    You: ${text}`);
     const exchange = await sendMessage(messages, text, {
@@ -153,6 +155,24 @@ async function runCase(test: TestCase): Promise<CaseResult> {
     totalOutputTokens += exchange.usage.output_tokens;
     if (exchange.replies.length) lastReply = exchange.replies.join("\n");
     if (verbose) for (const r of exchange.replies) console.log(`    Assistant: ${r.replace(/\n/g, "\n               ")}`);
+
+    // This message's own reply check (if it has one).
+    const thisReply = exchange.replies.join("\n");
+    const short = (s: string) => `"${s.replace(/\s+/g, " ").slice(0, 120)}"`;
+    if (reply && !reply.test(thisReply)) {
+      result.problems.push(`reply to "${text.slice(0, 40)}" doesn't match ${reply}: ${short(thisReply)}`);
+    }
+    if (language && exchange.language !== language) {
+      result.problems.push(`reply to "${text.slice(0, 40)}": language tag is "${exchange.language ?? "missing"}", expected "${language}"`);
+    }
+    // Every answer should carry a [lang:xx] tag (the web app reads it aloud in that language).
+    if (exchange.ok && exchange.replies.length && !exchange.language) result.missingLanguage++;
+    if (/\[lang:/i.test(thisReply)) result.problems.push(`a [lang:] tag was left in the reply text`);
+    const bad = replyNot?.exec(thisReply);
+    if (bad) {
+      const around = thisReply.slice(Math.max(0, bad.index - 50), bad.index + bad[0].length + 50);
+      result.problems.push(`reply to "${text.slice(0, 40)}" contains "${bad[0]}" (it must not): ${short(`…${around}…`)}`);
+    }
 
     for (const call of exchange.toolCalls) {
       const dose = guessedDose(call, userText);
@@ -210,6 +230,7 @@ let passed = 0;
 let guessedDoses = 0;
 let falseClaims = 0;
 let apiErrors = 0;
+let missingLanguage = 0;
 
 for (const [i, test] of selected.entries()) {
   const label = `${String(i + 1).padStart(2)}. ${test.name}`;
@@ -225,6 +246,7 @@ for (const [i, test] of selected.entries()) {
   guessedDoses += result.guessedDoses.length;
   falseClaims += result.falseClaims.length;
   apiErrors += result.apiErrors;
+  missingLanguage += result.missingLanguage;
 
   if (result.problems.length === 0) {
     passed++;
@@ -243,6 +265,7 @@ console.log(`\n${passed}/${selected.length} passed`);
 console.log(`Guessed doses: ${guessedDoses}`);
 console.log(`False claims:  ${falseClaims}`);
 console.log(`API errors:    ${apiErrors}`);
+console.log(`No lang tag:   ${missingLanguage} (answers without [lang:xx]; read aloud in the mic language)`);
 console.log(`\nModel:         ${MODEL}`);
 console.log(`Input tokens:  ${totalInputTokens.toLocaleString("en-US")} (not cached)`);
 console.log(`Cache write:   ${totalCacheWriteTokens.toLocaleString("en-US")}`);

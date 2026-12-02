@@ -294,9 +294,14 @@ a { color: var(--accent); }
 
 /* --- Voice ------------------------------------------------------------------------------ */
 
-.voice-settings { display: grid; gap: 10px; margin-bottom: 16px; }
-.segmented-small { margin-bottom: 0; }
-.segmented-small button { min-height: 48px; }
+.voice-settings { display: grid; gap: 4px; margin-bottom: 16px; }
+/* Microphone language: folded away at the bottom of Medicines. */
+.settings { margin-top: 32px; }
+.settings summary { min-height: 48px; display: flex; align-items: center; color: var(--muted); font-size: 18px; cursor: pointer; }
+.settings summary::before { content: "▸"; margin-right: 10px; }
+.settings[open] summary::before { content: "▾"; }
+.settings summary::-webkit-details-marker { display: none; }
+.settings summary { list-style: none; }
 .voice-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 
 .toggle { display: inline-flex; align-items: center; gap: 12px; min-height: 48px; cursor: pointer; }

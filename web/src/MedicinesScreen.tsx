@@ -2,6 +2,36 @@
 // Uses GET /api/medications: no Claude call.
 import { useEffect, useState } from "react";
 import { ApiError, FOOD_LABEL, SLOT_LABEL, getMedications, type Medication } from "./api";
+import { MIC_LANGS, canListen, loadMicLang, micLangLabel, saveMicLang, type MicLang } from "./speech";
+
+// The language the Chat microphone listens for, remembered on this device.
+// Folded away (<details>): it starts as the phone's language, so most of the
+// time it never needs changing. (Claude replies in whatever language I use, and
+// read-aloud follows each answer's language: neither uses this.)
+function MicLanguage() {
+  const [lang, setLang] = useState<MicLang>(loadMicLang);
+  if (!canListen) return null;
+  return (
+    <details className="settings">
+      <summary>Microphone language: {micLangLabel(lang)}</summary>
+      <p className="muted">The language the microphone in Chat listens for.</p>
+      <div className="segmented" role="group" aria-label="Microphone language">
+        {MIC_LANGS.map((l) => (
+          <button
+            key={l.id}
+            aria-pressed={lang === l.id}
+            onClick={() => {
+              setLang(l.id);
+              saveMicLang(l.id);
+            }}
+          >
+            {l.label}
+          </button>
+        ))}
+      </div>
+    </details>
+  );
+}
 
 type Filter = "current" | "stopped";
 
@@ -82,6 +112,8 @@ export function MedicinesScreen() {
           Download backup
         </a>
       </section>
+
+      <MicLanguage />
     </>
   );
 }

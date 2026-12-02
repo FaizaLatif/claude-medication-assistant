@@ -1,12 +1,13 @@
-// Voice in the Chat screen, using what the browser already has (no package,
-// no server change):
-//   - speech to text: SpeechRecognition (Chrome calls it webkitSpeechRecognition)
-//   - text to speech: speechSynthesis
+// Voice in the Chat screen, using what the browser already has (no package):
+//   - speech to text: SpeechRecognition (Chrome calls it webkitSpeechRecognition),
+//     in the microphone language I chose
+//   - text to speech: speechSynthesis, in each answer's own language (the
+//     server sends it with the reply), with the best voice the phone has
 // Privacy: Chrome sends the recorded audio to Google to turn it into text,
 // and Safari sends it to Apple. Reading aloud happens on the phone.
 
-export type VoiceLang = "en-GB" | "pt-PT";
-export const VOICE_LANGS: { id: VoiceLang; label: string }[] = [
+export type MicLang = "en-GB" | "pt-PT";
+export const MIC_LANGS: { id: MicLang; label: string }[] = [
   { id: "en-GB", label: "English" },
   { id: "pt-PT", label: "Português" },
 ];
@@ -28,8 +29,18 @@ function save(key: string, value: string): void {
   }
 }
 
-export const loadVoiceLang = (): VoiceLang => (load("voice-lang") === "pt-PT" ? "pt-PT" : "en-GB");
-export const saveVoiceLang = (lang: VoiceLang) => save("voice-lang", lang);
+// The microphone language (bottom of the Medicines screen): what the browser
+// listens for. Until I choose one, it follows the phone/browser language:
+// Portuguese -> pt-PT, anything else -> English. Read-aloud doesn't use it: it
+// follows each answer's own language (from the server).
+// (Saved under the old key "voice-lang", so an earlier choice is kept.)
+export function loadMicLang(): MicLang {
+  const saved = load("voice-lang");
+  if (saved === "en-GB" || saved === "pt-PT") return saved;
+  return navigator.language.toLowerCase().startsWith("pt") ? "pt-PT" : "en-GB";
+}
+export const micLangLabel = (lang: MicLang) => MIC_LANGS.find((l) => l.id === lang)?.label ?? lang;
+export const saveMicLang = (lang: MicLang) => save("voice-lang", lang);
 export const loadReadAloud = (): boolean => load("read-aloud") === "on";
 export const saveReadAloud = (on: boolean) => save("read-aloud", on ? "on" : "off");
 
@@ -68,7 +79,7 @@ export interface Listener {
 // (it changes as the browser gets more sure). When I pause or tap stop,
 // onDone gets the final words ("" if nothing was heard).
 export function listen(
-  lang: VoiceLang,
+  lang: MicLang,
   handlers: { onWords: (said: string) => void; onDone: (said: string) => void; onError: (message: string) => void },
 ): Listener {
   if (!Recognition) throw new Error("Speech recognition is not supported");
@@ -131,23 +142,52 @@ export function textForSpeech(text: string): string {
     .trim();
 }
 
-// Prefer a voice for exactly this language (pt-PT, not pt-BR), else any Portuguese/English one.
-function pickVoice(lang: VoiceLang): SpeechSynthesisVoice | undefined {
-  const voices = speechSynthesis.getVoices();
-  const norm = (l: string) => l.replace("_", "-").toLowerCase();
-  return (
-    voices.find((v) => norm(v.lang) === lang.toLowerCase()) ??
-    voices.find((v) => norm(v.lang).startsWith(lang.slice(0, 2)))
-  );
+// The answer's language from the server ("pt", "en", "es"...) -> the voice
+// language to look for. Portuguese means Portugal's (pt-PT), not Brazil's.
+const PREFERRED: Record<string, string> = { pt: "pt-PT", en: "en-GB" };
+export function voiceLangFor(code: string): string {
+  const base = code.toLowerCase().slice(0, 2);
+  return PREFERRED[base] ?? code;
 }
+
+// The most natural voice the phone has for this language. Each voice gets points:
+//   exactly this language (pt-PT, not pt-BR)    +100   (same language, other country: +50)
+//   "Natural", "Online", "Neural", "Enhanced",
+//   "Premium" (the newer, human-sounding voices) +20
+//   a Google voice                                +10   (better than old system voices in Chrome)
+//   the phone's default voice                     +5
+//   "compact" / eSpeak (robotic)                  -20
+function pickVoice(lang: string): SpeechSynthesisVoice | undefined {
+  const want = lang.toLowerCase();
+  const score = (v: SpeechSynthesisVoice) => {
+    const l = v.lang.replace("_", "-").toLowerCase();
+    let points = l === want ? 100 : l.startsWith(want.slice(0, 2)) ? 50 : -1000;
+    if (/natural|neural|enhanced|premium|online/i.test(v.name)) points += 20;
+    if (/google/i.test(v.name)) points += 10;
+    if (v.default) points += 5;
+    if (/compact|espeak/i.test(v.name)) points -= 20;
+    return points;
+  };
+  const best = speechSynthesis.getVoices().reduce<SpeechSynthesisVoice | undefined>(
+    (top, v) => (!top || score(v) > score(top) ? v : top),
+    undefined,
+  );
+  return best && score(best) > 0 ? best : undefined; // none for this language: the browser chooses
+}
+
+// Chrome loads its voice list in the background: ask for it early, so it's
+// ready by the first answer.
+if (canSpeak) speechSynthesis.getVoices();
 
 // Each speak() gets a number, so a reply that was stopped can't report
 // "finished" while the next one is being read.
 let current = 0;
 
 // Reads the text aloud, one sentence at a time (Chrome can cut off long text).
+// language = the answer's language, e.g. "pt" (the best voice for it is chosen).
 // onDone runs when it finishes or fails, not when stopSpeaking() stops it.
-export function speak(text: string, lang: VoiceLang, onDone: () => void): void {
+export function speak(text: string, language: string, onDone: () => void): void {
+  const lang = voiceLangFor(language);
   speechSynthesis.cancel();
   const id = ++current;
   const sentences = textForSpeech(text)

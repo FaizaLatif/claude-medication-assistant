@@ -49,6 +49,7 @@ export interface ToolCall {
 
 export interface ChatAnswer {
   reply: string;
+  language: string | null; // the reply's language, e.g. "pt" or "en" (null if unknown)
   toolCalls: ToolCall[];
   sources: { title: string; url: string }[];
   problem?: string;

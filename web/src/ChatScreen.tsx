@@ -5,18 +5,16 @@
 import { Fragment, useEffect, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent, type SetStateAction } from "react";
 import { ApiError, resetChat, sendChat, type ChatAnswer } from "./api";
 import {
-  VOICE_LANGS,
   canListen,
   canSpeak,
   listen,
   loadReadAloud,
-  loadVoiceLang,
+  loadMicLang,
+  micLangLabel,
   saveReadAloud,
-  saveVoiceLang,
   speak,
   stopSpeaking,
   type Listener,
-  type VoiceLang,
 } from "./speech";
 
 export interface Bubble {
@@ -82,7 +80,10 @@ export function ChatScreen({ bubbles, setBubbles }: { bubbles: Bubble[]; setBubb
   const endRef = useRef<HTMLDivElement>(null);
 
   // Voice settings (remembered in this browser) and what's happening now.
-  const [lang, setLang] = useState<VoiceLang>(loadVoiceLang);
+  // The microphone language is chosen at the bottom of Medicines; this screen is
+  // re-created each time I open the Chat tab, so it always reads the latest one.
+  // Read-aloud doesn't use it: it follows each answer's own language.
+  const [micLang] = useState(loadMicLang);
   const [readAloud, setReadAloud] = useState(loadReadAloud);
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
@@ -119,7 +120,8 @@ export function ChatScreen({ bubbles, setBubbles }: { bubbles: Bubble[]; setBubb
       ]);
       if (readAloud && canSpeak && answer.reply) {
         setSpeaking(true);
-        speak(answer.reply, lang, () => setSpeaking(false));
+        // In the answer's own language; if the server didn't say, the mic language.
+        speak(answer.reply, answer.language ?? micLang, () => setSpeaking(false));
       }
     } catch (e) {
       // The server did NOT keep my message: say so, and put it back in the box.
@@ -156,7 +158,7 @@ export function ChatScreen({ bubbles, setBubbles }: { bubbles: Bubble[]; setBubb
     const before = draft;
     setVoiceNote("");
     try {
-      listenerRef.current = listen(lang, {
+      listenerRef.current = listen(micLang, {
         onWords: (said) => setDraft(joinText(before, said)),
         onDone: (said) => {
           listenerRef.current = null;
@@ -169,11 +171,6 @@ export function ChatScreen({ bubbles, setBubbles }: { bubbles: Bubble[]; setBubb
     } catch {
       setVoiceNote("Speech recognition didn't start. Use the mic on your keyboard instead.");
     }
-  }
-
-  function chooseLang(next: VoiceLang) {
-    setLang(next);
-    saveVoiceLang(next);
   }
 
   function toggleReadAloud(on: boolean) {
@@ -214,13 +211,6 @@ export function ChatScreen({ bubbles, setBubbles }: { bubbles: Bubble[]; setBubb
 
       {(canListen || canSpeak) && (
         <div className="voice-settings">
-          <div className="segmented segmented-small" role="group" aria-label="Speech language">
-            {VOICE_LANGS.map((l) => (
-              <button key={l.id} type="button" aria-pressed={lang === l.id} onClick={() => chooseLang(l.id)}>
-                {l.label}
-              </button>
-            ))}
-          </div>
           {canSpeak && (
             <div className="voice-row">
               <label className="toggle">
@@ -233,8 +223,7 @@ export function ChatScreen({ bubbles, setBubbles }: { bubbles: Bubble[]; setBubb
                 </button>
               )}
             </div>
-          )}
-        </div>
+          )}        </div>
       )}
 
       <div className="bubbles" aria-live="polite">
@@ -305,7 +294,7 @@ export function ChatScreen({ bubbles, setBubbles }: { bubbles: Bubble[]; setBubb
         </div>
         <p className="voice-note muted" aria-live="polite">
           {listening
-            ? "Listening… Tap the microphone to stop."
+            ? `Listening (${micLangLabel(micLang)})… Tap the microphone to stop.`
             : voiceNote || (!canListen && "Tip: to speak instead of typing, use the microphone on your keyboard.")}
         </p>
       </form>

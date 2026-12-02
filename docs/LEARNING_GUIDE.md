@@ -353,12 +353,28 @@ Everything uses what the **browser already has** (`web/src/speech.ts`). No packa
 | | Browser feature | How it works in my app |
 |---|---|---|
 | **Speak** (speech to text) | `SpeechRecognition` (Chrome: `webkitSpeechRecognition`) | Big mic button next to the text box. Tap to start; tap again, or just pause, to stop. The words appear in the box while I speak (`interimResults`), then the message is **sent by itself** |
-| **Listen** (text to speech) | `speechSynthesis` | "Read answers aloud" checkbox. Each new answer is read in the chosen language |
+| **Listen** (text to speech) | `speechSynthesis` | "Read answers aloud" checkbox. Each new answer is read in **its own language**, with the best voice the phone has |
 
-- **Language**: English (`en-GB`) or Português (`pt-PT`), for both. It picks a real pt-PT voice if the phone
-  has one, before a Brazilian one.
-- **Remembered** in `localStorage` (the language and the checkbox), unlike the bubbles (`sessionStorage`,
-  this tab only).
+- **Three languages, each decided in the right place** *(my chats "Simplify languages" and "Automatic voice")*:
+  - **Claude's reply** follows me: the system prompt says to reply in the language of my *latest* message,
+    and switch when I switch. No setting.
+  - **Read-aloud** follows the reply. Claude starts every answer with a hidden tag, e.g. `[lang:pt] Olá!…`.
+    `takeLanguageTag()` in `src/agent.ts` removes it and returns `language: "pt"`; `/api/chat` sends it with
+    the reply (`language`, or `null`), and `speak()` picks a voice for it. No setting.
+  - **The microphone** is the only one that needs a setting: the browser must know what to listen for
+    *before* I speak. It starts as the phone's language (`navigator.language`: Portuguese → `pt-PT`, anything
+    else → `en-GB`). To change it: **Microphone language**, folded away at the very bottom of Medicines.
+    While listening, Chat says "Listening (English)…".
+- **Why a tag and not guessing in code?** Claude already knows which language it wrote. Guessing from words
+  ("não", "the") is weaker, and wouldn't work for a third language. The tag stays in the saved conversation,
+  so Claude sees it on its earlier answers and keeps doing it. If a tag is missing, read-aloud uses the
+  microphone language; `npm test` counts missing tags ("No lang tag").
+- **The most natural voice:** `voiceLangFor()` turns `pt` into `pt-PT` (Portugal, not Brazil) and `en` into
+  `en-GB`. `pickVoice()` then gives each voice points: exactly this language (+100, same language from
+  another country +50), "Natural / Online / Neural / Enhanced / Premium" names (+20), Google voices (+10),
+  the default voice (+5), robotic "compact" voices (−20). The highest score wins.
+- **Remembered** in `localStorage` (the microphone language and the checkbox), unlike the bubbles
+  (`sessionStorage`, this tab only).
 - **What's read:** only the main answer. `textForSpeech()` drops a "Sources:" / "Fontes:" list, lines that
   are only links, URLs and `**`. (The source links under a bubble are kept separately, so they're never read.)
   It reads one sentence at a time, because Chrome can stop in the middle of a long text.
@@ -395,7 +411,7 @@ Everything uses what the **browser already has** (`web/src/speech.ts`). No packa
 cd ~/Documents/Projects/claude-medication-assistant   # go to the project
 
 npm start            # run the assistant (uses the API = costs a little). Type "exit" to quit.
-npm test             # run the 22 test conversations (uses the API = costs a little)
+npm test             # run the 23 test conversations (uses the API = costs a little)
 npm test -- --only export      # only the cases whose name contains "export"
 npm test -- --verbose          # also print every conversation (and the cache line of each response)
 npm run test:haiku   # the same tests with claude-haiku-5-5 (the default)
@@ -615,6 +631,11 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
   - ✅ Installable (PWA) *(my chat "Step 17")*: manifest, icons, iPhone tags. Android needs HTTPS (Chrome flag for now).
   - ✅ Voice in the Chat screen: speak instead of typing, answers read aloud (English / Português).
     See "Voice in the Chat screen". ⬜ Try it on the phone.
+  - ✅ Simpler languages: Claude replies in my language (and switches with me); exports use the conversation's
+    language unless I name one; the voice language moved to Medicines. New test case
+    "language: follows the user, export in the last language".
+  - ✅ Automatic voice: Claude tags each answer's language (`[lang:pt]`), the server returns it, read-aloud
+    picks the best voice for it. The setting is now only "Microphone language" (folded away in Medicines).
   - ⬜ Login + HTTPS (real certificate), so it's safe to use beyond my home Wi-Fi and installs on Android.
 - ⬜ **Step 17: Beyond the course**: add a medicine from a photo/PDF of a prescription, always with a confirmation step.
 - ⬜ **Step 18: Showcase**
@@ -660,6 +681,19 @@ Legend: ✅ done · 🟡 in progress · ⬜ to do
 - **Many browser features need a secure site (HTTPS):** installing a PWA on Android, the microphone.
   `localhost` counts as secure, a Wi-Fi address like `192.168.1.14` doesn't.
 - **"Free" browser features aren't always private.** Speech recognition in Chrome sends the audio to Google.
+- **Examples in a prompt get copied word for word.** My prompt said: end with *"Please confirm with your
+  pharmacist or doctor."* → Haiku put that English sentence at the end of Portuguese answers. Fix: one line
+  saying quoted phrases are examples, to be said in the user's language.
+- **"Switch language" needed an example.** The plain rule wasn't enough: after a Portuguese start, Haiku kept
+  answering an English question in Portuguese. What worked: a "Language" section at the top, "look only at the
+  latest message", and one concrete example. My test ran 5/5 after that (it failed 2 of 4 before).
+- **Ask the model for small facts in a fixed format, and parse them in code.** A `[lang:pt]` tag at the start
+  of the answer is cheap (a few tokens) and my code removes it, so I never see it. The app gets information
+  only the model has (which language it wrote in) without a second request.
+- **Run a new test several times.** The model isn't the same every time: one pass can be luck.
+- **A test can check each reply, not only the last one**: a message in `tests/cases.ts` can be
+  `{ text, reply, replyNot }`. For words with accents, `\b` doesn't work in JavaScript regexes ("está"),
+  so `words()` uses `(?<!\p{L})…(?!\p{L})` ("not next to another letter").
 
 ### Chat tests for Steps 4 and 5 (run with `npm start`)
 
